@@ -232,3 +232,47 @@ describe("webgpu engine", () => {
     expect(losses.webgpu[24]).toBeLessThan(losses.webgpu[0] * 0.5);
   });
 });
+
+describe("quantized parity", () => {
+  const data = (n: number, seed: number) => {
+    const rng = new hf.Rng(seed);
+    return Float32Array.from({ length: n }, () => rng.normal());
+  };
+
+  it("packed words round-trip bit for bit", async () => {
+    const words = Uint32Array.from([0, 1, 0xffffffff, 0x7fc00001, 0xff800000, 0x80000000, 0x12345678]);
+    const s = gpu.uploadU32(words);
+    expect(Array.from(new Uint32Array((await gpu.read(s)).buffer))).toEqual(Array.from(words));
+    gpu.release(s);
+  });
+
+  for (const bits of [8, 4] as const) {
+    it(`qlinear int${bits} (incl. ragged tiles, the input grad, and a 1-row batch)`, async () => {
+      // 37 x 72 is not a multiple of the 16-wide tile in either dim.
+      const q = hf.quant.quantize(data(37 * 72, 1), [37, 72], { bits, groupSize: 8 });
+      for (const shape of [[3, 5, 72], [1, 72]]) {
+        const w: Record<string, hf.quant.QTensor> = {};
+        await parity((x) => {
+          const be = hf.getBackend().name;
+          w[be] ??= hf.quant.QTensor.from(q);
+          return hf.quant.qlinear(x, w[be]);
+        }, [shape]);
+        Object.values(w).forEach((t) => t.dispose());
+      }
+    });
+
+    it(`qembedding int${bits} matches the CPU and the host dequantization`, async () => {
+      const q = hf.quant.quantize(data(50 * 16, 2), [50, 16], { bits });
+      const ids = [0, 49, 50, -1, 7, 7, 23];
+      const run = async (backend: string) => {
+        hf.useBackend(backend);
+        using w = hf.quant.QTensor.from(q);
+        return hf.scope(() => hf.quant.qembedding(hf.tensor(ids, [7]), w).data());
+      };
+      const want = await run("cpu");
+      expect(Array.from(await run("webgpu"))).toEqual(Array.from(want));
+      const d = hf.quant.dequantize(q);
+      expect(Array.from(want.subarray(16, 32))).toEqual(Array.from(d.subarray(49 * 16, 50 * 16)));
+    });
+  }
+});

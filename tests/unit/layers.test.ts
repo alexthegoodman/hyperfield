@@ -81,7 +81,7 @@ describe("buffers", () => {
     expect(a.parameters().length).toBe(2);
     const sd = await a.stateDict();
     expect(Object.keys(sd).sort()).toEqual(["fixed", "lin.bias", "lin.weight"]);
-    sd.fixed.data.fill(7);
+    (sd.fixed as hf.nn.TensorEntry).data.fill(7);
     const b = new M();
     b.loadStateDict(sd);
     expect(vals(b.fixed)).toEqual([7, 7, 7]);

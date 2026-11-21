@@ -1,5 +1,5 @@
 import { numel } from "../shape.ts";
-import type { Backend, BackendStats, BinaryOp, MatmulDims, ReduceOp, Storage, UnaryOp } from "./types.ts";
+import type { Backend, BackendStats, BinaryOp, MatmulDims, QuantFormat, ReduceOp, Storage, UnaryOp } from "./types.ts";
 import {
   FILL,
   GATHER,
@@ -9,6 +9,8 @@ import {
   TILE,
   WG,
   binaryKernel,
+  qgatherKernel,
+  qmatmulKernel,
   reduceKernel,
   reduceWgKernel,
   unaryKernel,
@@ -133,6 +135,12 @@ export class WebGpuBackend implements Backend {
     return s;
   }
 
+  uploadU32(data: Uint32Array): Storage {
+    const s = this.newStorage(data.length);
+    if (data.length) this.device.queue.writeBuffer(s.buffer, 0, data.buffer, data.byteOffset, data.byteLength);
+    return s;
+  }
+
   release(s: Storage): void {
     this.live--;
     this.liveBytes -= s.size * 4;
@@ -183,13 +191,13 @@ export class WebGpuBackend implements Backend {
   }
 
   /**
-   * Bindings: 0 = info, 1 = a, 2 = out, 3 = b (only those the kernel declares).
+   * Bindings: 0 = info, 1 = a, 2 = out, 3 = b, 4 = c (only those the kernel declares).
    * `groups` is the 1D workgroup count, split over x/y to stay under the per-dim limit.
    */
   private dispatch(
     pipeline: GPUComputePipeline,
     info: number[],
-    inputs: { a?: Storage; b?: Storage },
+    inputs: { a?: Storage; b?: Storage; c?: Storage },
     out: GpuStorage,
     groups: number | [number, number, number],
   ): GpuStorage {
@@ -200,6 +208,7 @@ export class WebGpuBackend implements Backend {
     ];
     if (inputs.a) entries.push({ binding: 1, resource: { buffer: buf(inputs.a) } });
     if (inputs.b) entries.push({ binding: 3, resource: { buffer: buf(inputs.b) } });
+    if (inputs.c) entries.push({ binding: 4, resource: { buffer: buf(inputs.c) } });
     const bindGroup = this.device.createBindGroup({ layout: pipeline.getBindGroupLayout(0), entries });
     if (!this.encoder) {
       this.encoder = this.device.createCommandEncoder();
@@ -220,7 +229,7 @@ export class WebGpuBackend implements Backend {
     return out;
   }
 
-  private elementwise(key: string, code: () => string, n: number, info: number[], inputs: { a?: Storage; b?: Storage }): Storage {
+  private elementwise(key: string, code: () => string, n: number, info: number[], inputs: { a?: Storage; b?: Storage; c?: Storage }): Storage {
     const out = this.newStorage(n);
     if (n === 0) return out;
     return this.dispatch(this.pipeline(key, code), info, inputs, out, Math.ceil(n / WG));
@@ -253,6 +262,19 @@ export class WebGpuBackend implements Backend {
   gather(a: Storage, index: Storage, outer: number, dim: number, inner: number, n: number): Storage {
     const total = outer * n * inner;
     return this.elementwise("gather", () => GATHER, total, [total, dim, inner, n], { a, b: index });
+  }
+
+  qgather(q: Storage, scales: Storage, index: Storage, rows: number, cols: number, n: number, fmt: QuantFormat): Storage {
+    const total = n * cols;
+    const info = [total, rows, cols, fmt.groupSize];
+    return this.elementwise(`qgather:${fmt.bits}`, () => qgatherKernel(fmt.bits), total, info, { a: q, b: index, c: scales });
+  }
+
+  qmatmul(x: Storage, q: Storage, scales: Storage, m: number, k: number, n: number, fmt: QuantFormat): Storage {
+    const out = this.newStorage(m * n);
+    if (!out.size) return out;
+    const groups: [number, number, number] = [Math.ceil(n / TILE), Math.ceil(m / TILE), 1];
+    return this.dispatch(this.pipeline(`qmatmul:${fmt.bits}`, () => qmatmulKernel(fmt.bits)), [m, k, n, fmt.groupSize], { a: x, b: q, c: scales }, out, groups);
   }
 
   reduce(op: ReduceOp, a: Storage, kept: number[], keptStrides: number[], red: number[], redStrides: number[]): Storage {

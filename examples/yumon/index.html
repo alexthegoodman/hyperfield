@@ -19,7 +19,15 @@
             <option value="cpu">cpu</option>
           </select>
         </label>
+        <label>weights
+          <select id="variant">
+            <option value="f32">f32 (model.pt)</option>
+            <option value="int8">int8</option>
+            <option value="int4">int4</option>
+          </select>
+        </label>
         <span id="adapter" class="muted"></span>
+        <a href="/examples/yumon/compare.html">compare f32 / int8 / int4</a>
       </div>
     </header>
 
@@ -27,7 +35,7 @@
       <section id="yumon">
         <div class="section-head">
           <h2>Chat</h2>
-          <p id="model-info" class="muted">PyTorch checkpoint loaded straight from <code>model.pt</code>. Needs <code>npm run link:yumon</code>.</p>
+          <p id="model-info" class="muted">PyTorch checkpoint loaded straight from <code>model.pt</code> (or its quantized copies). Needs <code>npm run link:yumon</code> (and <code>npm run quantize:yumon</code>).</p>
           <span id="yumon-status" class="status" data-status="idle"></span>
         </div>
         <form id="ask" class="ask">

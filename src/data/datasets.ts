@@ -17,7 +17,8 @@ export async function fetchBytes(url: string, init?: RequestInit): Promise<Uint8
   const res = await fetch(url, init);
   if (!res.ok) throw new Error(`Fetching ${url} failed: ${res.status} ${res.statusText}`);
   const bytes = new Uint8Array(await res.arrayBuffer());
-  if (bytes[0] !== 0x1f || bytes[1] !== 0x8b) return bytes;
+  // Magic, deflate method, reserved flag bits clear: a safetensors header length rarely looks like that.
+  if (bytes[0] !== 0x1f || bytes[1] !== 0x8b || bytes[2] !== 8 || bytes[3] & 0xe0) return bytes;
   const stream = new Blob([bytes]).stream().pipeThrough(new DecompressionStream("gzip"));
   return new Uint8Array(await new Response(stream).arrayBuffer());
 }

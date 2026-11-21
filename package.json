@@ -35,7 +35,8 @@
     "test:bdd": "bddgen && playwright test",
     "test:all": "npm run typecheck && npm run test && npm run test:gpu && npm run test:bdd",
     "fetch:mnist": "node scripts/fetch-mnist.mjs",
-    "link:yumon": "node scripts/link-yumon.mjs"
+    "link:yumon": "node scripts/link-yumon.mjs",
+    "quantize:yumon": "node scripts/quantize-yumon.mjs"
   },
   "devDependencies": {
     "@playwright/test": "^1.65.1",

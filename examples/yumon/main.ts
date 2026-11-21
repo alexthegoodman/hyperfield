@@ -1,8 +1,8 @@
 import * as hf from "../../src/index.ts";
-import { type Yumon, generate, loadYumon, promptIds, topK } from "./model.ts";
+import { type Variant, type Yumon, generate, loadYumon, promptIds, topK, weightBytes, weightsFile } from "./model.ts";
 
 // URL params drive the BDD tests:
-// ?backend=webgpu&model=/models/yumon-pytorch-cp1/&prompt=How%20do%20plants%20grow%3F&temperature=0&seed=1
+// ?backend=webgpu&quant=int4&model=/models/yumon-pytorch-cp1/&prompt=How%20do%20plants%20grow%3F&temperature=0&seed=1
 const params = new URLSearchParams(location.search);
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -15,13 +15,15 @@ export interface Turn {
 
 declare global {
   interface Window {
-    yumon: { hf: typeof hf; backend?: string; loadMs?: number; params?: number; turns: Turn[]; error?: string };
+    yumon: { hf: typeof hf; backend?: string; variant?: Variant; loadMs?: number; params?: number; fileBytes?: number; weightBytes?: number; turns: Turn[]; error?: string };
   }
 }
 window.yumon = { hf, turns: [] };
 
 const backendSel = $<HTMLSelectElement>("backend");
 backendSel.value = params.get("backend") ?? "auto";
+const variantSel = $<HTMLSelectElement>("variant");
+variantSel.value = params.get("quant") ?? "f32";
 for (const [param, id] of [["temperature", "temperature"], ["topk", "topk"], ["max", "max-tokens"]]) {
   const v = params.get(param);
   if (v !== null) $<HTMLInputElement>(id).value = v;
@@ -45,17 +47,22 @@ async function load(): Promise<void> {
   window.yumon.backend = b.name;
   const info = b instanceof hf.WebGpuBackend ? b.adapterInfo : null;
   $("adapter").textContent = info ? `${b.name} · ${[info.vendor, info.architecture, info.description].filter(Boolean).join(" ")}` : b.name;
-  setStatus("loading", `loading ${modelUrl}model.pt...`);
+  const variant = variantSel.value as Variant;
+  setStatus("loading", `loading ${modelUrl}${weightsFile(variant)}...`);
   const t0 = performance.now();
-  yumon = await loadYumon(modelUrl);
+  yumon = await loadYumon(modelUrl, variant);
   await hf.sync();
   if (b instanceof hf.WebGpuBackend) b.trim(); // drop the random-init buffers loadStateDict replaced
   const ms = performance.now() - t0;
   const c = yumon.config;
   window.yumon.loadMs = ms;
   window.yumon.params = yumon.model.numParameters();
+  window.yumon.variant = variant;
+  window.yumon.fileBytes = yumon.fileBytes;
+  window.yumon.weightBytes = weightBytes(yumon.model);
   $("model-info").textContent =
-    `${modelUrl} · ${(yumon.model.numParameters() / 1e6).toFixed(1)}M params · ${c.n_layers} layers, ${c.embed_dim} wide, ${c.attn_heads} heads, ` +
+    `${modelUrl}${weightsFile(variant)} · ${(yumon.fileBytes / 1e6).toFixed(1)} MB file, ${(window.yumon.weightBytes / 1e6).toFixed(1)} MB of weights on ${b.name} · ` +
+    `${(yumon.model.numParameters() / 1e6).toFixed(1)}M params · ${c.n_layers} layers, ${c.embed_dim} wide, ${c.attn_heads} heads, ` +
     `vocab ${c.vocab_size}, context ${c.max_seq_len}` +
     `${c.ngram ? ` · N-Grammer ${c.ngram.num_clusters}x${c.ngram.heads}` : ""}${c.jl_ffn_dim ? ` · JL ffn ${c.jl_ffn_dim}` : ""}` +
     `${c.gated_attention && c.gated_attention !== "none" ? ` · ${c.gated_attention} gates` : ""}`;
@@ -131,6 +138,7 @@ async function ask(prompt: string): Promise<void> {
 }
 
 backendSel.addEventListener("change", () => void load());
+variantSel.addEventListener("change", () => void load());
 $("ask").addEventListener("submit", (e) => {
   e.preventDefault();
   const input = $<HTMLInputElement>("prompt");

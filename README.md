@@ -50,7 +50,7 @@ i5-12500, Intel UHD Graphics 770 (integrated).
 
 Both backends classify the same 9441 test digits correctly after one epoch, and their final
 losses match to six significant figures. Bundle size: `dist/index.js` + its shared chunk is
-about 70 kB minified (22 kB gzip), and `dist/viz.js` is 20 kB (7 kB gzip).
+about 88 kB minified (26 kB gzip), and `dist/viz.js` is 20 kB (7 kB gzip).
 
 ## PyTorch checkpoints: the Yumon decoder
 
@@ -86,6 +86,46 @@ npm run link:yumon        # copies model.pt, config.json, tokenizer.json into pu
 npm run dev               # chat at http://localhost:5173/examples/yumon/
 ```
 
+### int8 / int4
+
+`npm run quantize:yumon` writes `model-int8.safetensors` and `model-int4.safetensors` next to
+`model.pt`: weight-only, symmetric, one f16 scale per 32 values (16 for the 16-wide N-Grammer
+rows), the largest value of each group mapped exactly to -128 / -8 (like llama.cpp's Q8_0 /
+Q4_0). Every Linear and Embedding weight is quantized (99.3% of the values); norms, centroids
+and the JL maps stay f32. The weights stay packed on the GPU and are dequantized inside the
+matmul and embedding-gather kernels.
+
+```ts
+const q = hf.quant.quantizeStateDict(hf.io.loadTorch(bytes), { bits: 4 }); // on the host
+model.loadStateDict(q); // Linear -> QLinear, Embedding -> QEmbedding
+await hf.quant.quantize_(model, { bits: 8 }); // or convert a loaded model in place
+```
+
+`/examples/yumon/compare.html` loads all three and runs the same prompts, then scores the 110
+samples `train_dec.py` holds out of its training cache (7141 supervised tokens). WebGPU, same
+machine; ms/token is the greedy average over its six prompts with all three models loaded:
+
+| weights | file | on the GPU | held-out loss | perplexity | top-1 | argmax = f32 | KL from f32 | ms/token |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| f32 | 109.4 MB | 109.3 MB | 2.8264 | 16.88 | 48.8% | - | - | 27.0 |
+| int8 | 30.7 MB | 33.4 MB | 2.8261 | 16.88 | 48.8% | 99.3% | 0.0003 | 23.2 |
+| int4 | 17.1 MB | 19.9 MB | 2.8390 | 17.10 | 48.5% | 92.5% | 0.0198 | 21.8 |
+
+The reference script dequantizes the same files in PyTorch: the quantized kernels match it as
+closely as f32 does (max logit error 2.6e-5 on WebGPU, 2.0e-5 on CPU, every greedy reply
+identical), and the held-out scores above agree with PyTorch's to 5 decimals. Speed barely
+moves because generation at these lengths is bound by the per-op dispatches, not by weight
+reads. On the device the scales are f32, so it holds a bit more than the file.
+
+Setup on top of the f32 steps (eval.json needs yumon-pet's training cache):
+
+```sh
+npm run quantize:yumon
+../yumon-pet/python-train/.venv/Scripts/python -I scripts/yumon_reference.py \
+  --python-train ../yumon-pet/python-train --checkpoint public/models/yumon-pytorch-cp1 \
+  --eval-cache ../yumon-pet/training-cache/massive-2/pretrain/samples.bin
+```
+
 ## Memory without `free()`
 
 GPU memory is invisible to the garbage collector, so Hyperfield gives you three layers:
@@ -119,17 +159,27 @@ frees each batch when the loop advances. Using a disposed tensor throws with its
 - lifetime: `dispose()`, `[Symbol.dispose]`, `.disposed`, `assign_(src)`
 
 **nn** `Module` (params and buffers found from fields and arrays, `call`, `onForward` hooks,
-`parameters`, `namedParameters`, `namedBuffers`, `stateDict`/`loadStateDict` (strict names and
-shapes), `train`/`eval`), `Parameter`, `Buffer(t, { persistent })`, `Linear`, `Embedding`,
-`RMSNorm(size, { eps })`, `ReLU`, `SiLU`, `Sigmoid`, `Tanh`, `Identity`, `Flatten`, `Sequential`.
+`parameters`, `namedParameters`, `namedBuffers`, `namedQuantized`, `stateDict`/`loadStateDict`
+(strict names and shapes; quantized entries swap Linear/Embedding for QLinear/QEmbedding),
+`train`/`eval`), `Parameter`, `Buffer(t, { persistent })`, `Linear`, `Embedding`,
+`RMSNorm(size, { eps })`, `ReLU`, `SiLU`, `Sigmoid`, `Tanh`, `Identity`, `Flatten`, `Sequential`,
+`QLinear`, `QEmbedding`.
 `nn.F`: `relu sigmoid tanh silu softmax logSoftmax mseLoss crossEntropy` (labels or soft targets),
-`binaryCrossEntropy`, `accuracy`, `linear`, `embedding`,
+`binaryCrossEntropy`, `accuracy`, `linear` and `embedding` (f32 or quantized weights),
 `scaledDotProductAttention(q, k, v, { isCausal, attnMask, scale })`.
+
+**quant** `quantize(data, [rows, cols], { bits: 8 | 4, groupSize })` / `dequantize(q)` on the
+host, `QTensor.from(q)` (`dequantize()`, `data()`, `byteSize`, `dispose()`), `qlinear(x, w, b)`
+(differentiable in x), `qembedding(ids, w)`, `quantizeStateDict(sd, { bits, groupSize, include })`,
+`quantize_(model, opts)`, `fitsFormat`, `quantizedBytes`.
 
 **io** `loadTorch(bytes, { prefix })` -> state dict from a `torch.save` zip (nested dicts
 flattened to dotted keys; f32/f16/bf16/f64/int dtypes converted to f32), `fetchTorch(url)`,
 `readTorch(bytes)` (the raw object tree), `readZip`. A small pickle reader, nothing is executed;
-unknown classes come back as `PickleObject`s.
+unknown classes come back as `PickleObject`s. `loadSafetensors(bytes)` / `fetchSafetensors(url)`
+(any numeric dtype to f32, quantized weights listed in the `hyperfield.quant` metadata),
+`saveSafetensors(sd, metadata)`, `readSafetensors`. Quantized weights are plain tensors in the
+file: `I8` [rows, cols] or `U8` [rows, cols / 2] (int4, low nibble first) plus `<name>.scales` (`F16`).
 
 **text** `Tokenizer.fromJSON(json)` / `fromUrl(url)`: Hugging Face `tokenizer.json`, BPE models
 with ByteLevel/Whitespace pre-tokenizers, NFC/NFD/NFKC/NFKD/Lowercase/Strip normalizers, added
@@ -166,22 +216,24 @@ npm run dev           # playground at http://localhost:5173
 npm run build:lib     # dist/ (ES modules + .d.ts)
 npm test              # CPU unit tests + finite-difference gradient checks (Node)
 npm run test:gpu      # WebGPU vs CPU parity for every op, in headless Chrome
-npm run test:bdd      # playground BDD: trains XOR + MNIST, screenshots to tests/output/
+npm run test:bdd      # BDD: playground (XOR, MNIST) and Yumon pages, screenshots to tests/output/
+npm run quantize:yumon # int8 / int4 safetensors of the linked Yumon checkpoint
 ```
 
 Layout: `src/tensor.ts` (tensor + autograd), `src/engine.ts` (scopes, grad mode),
 `src/backend/` (CPU reference, WebGPU + WGSL kernels), `src/nn`, `src/optim.ts`, `src/data`,
-`src/io` (torch checkpoints), `src/text` (tokenizers), `src/viz`, `examples/` (playground,
+`src/io` (torch + safetensors checkpoints), `src/quant`, `src/text` (tokenizers), `src/viz`, `examples/` (playground,
 `examples/yumon`), `tests/unit`, `tests/gpu`, `tests/features`. The Yumon tests skip when
 `public/models/yumon-pytorch-cp1` is missing.
 
 Backends implement a small kernel contract (`src/backend/types.ts`): unary, broadcast binary,
-strided copy, reduce, batched matmul, one-hot, gather, fill. Broadcasting, transposes and dim
+strided copy, reduce, batched matmul, one-hot, gather, fill, and the quantized gather and matmul. Broadcasting, transposes and dim
 collapsing happen in the tensor layer, so kernels stay shape-agnostic.
 
 ## Known limits
 
-- f32 only. No Conv, Dropout or BatchNorm yet. Attention is plain ops (no flash attention).
+- f32 activations only; weights can be int8 / int4 (weight-only, round-to-nearest, no
+  calibration, not trainable). No Conv, Dropout or BatchNorm yet. Attention is plain ops.
 - No KV cache: `examples/yumon` recomputes the whole prefix for every generated token.
 - Modules initialize their weights before `loadStateDict` replaces them, which is wasted work
   when loading a checkpoint (Yumon: 1.7 s to build and load on the CPU backend).

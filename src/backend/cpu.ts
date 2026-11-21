@@ -1,5 +1,5 @@
 import { numel } from "../shape.ts";
-import type { Backend, BackendStats, BinaryOp, MatmulDims, ReduceOp, Storage, UnaryOp } from "./types.ts";
+import type { Backend, BackendStats, BinaryOp, MatmulDims, QuantFormat, ReduceOp, Storage, UnaryOp } from "./types.ts";
 
 class CpuStorage implements Storage {
   readonly data: Float32Array;
@@ -13,6 +13,25 @@ class CpuStorage implements Storage {
 
 function sto(s: Storage): Float32Array {
   return (s as CpuStorage).data;
+}
+
+/** The same bytes as u32 words. */
+function words(s: Storage): Uint32Array {
+  const d = sto(s);
+  return new Uint32Array(d.buffer, d.byteOffset, d.length);
+}
+
+/** Row `r` of a quantized [rows, cols] matrix into `out` (cols values). */
+function dequantRow(q: Uint32Array, scales: Float32Array, r: number, cols: number, { bits, groupSize }: QuantFormat, out: Float32Array): void {
+  const per = 32 / bits;
+  const base = r * cols;
+  for (let j = 0; j < cols; j++) {
+    const e = base + j;
+    const shift = (e % per) * bits;
+    // Shift the lane to the top, then arithmetic-shift back down to sign-extend it.
+    const v = (q[(e / per) | 0] << (32 - shift - bits)) >> (32 - bits);
+    out[j] = v * scales[(e / groupSize) | 0];
+  }
 }
 
 export const unaryFns: Record<UnaryOp, (x: number, p: number) => number> = {
@@ -76,6 +95,10 @@ export class CpuBackend implements Backend {
 
   upload(data: Float32Array): Storage {
     return this.make(new Float32Array(data));
+  }
+
+  uploadU32(data: Uint32Array): Storage {
+    return this.make(new Float32Array(data.slice().buffer));
   }
 
   fill(size: number, value: number): Storage {
@@ -192,6 +215,38 @@ export class CpuBackend implements Backend {
         if (r < 0 || r >= dim) continue;
         const src = (o * dim + r) * inner;
         out.set(x.subarray(src, src + inner), (o * n + i) * inner);
+      }
+    }
+    return s;
+  }
+
+  qgather(q: Storage, scales: Storage, index: Storage, rows: number, cols: number, n: number, fmt: QuantFormat): Storage {
+    const [s, out] = this.alloc(n * cols);
+    const w = words(q);
+    const sc = sto(scales);
+    const idx = sto(index);
+    const row = new Float32Array(cols);
+    for (let i = 0; i < n; i++) {
+      const r = Math.round(idx[i]);
+      if (r < 0 || r >= rows) continue;
+      dequantRow(w, sc, r, cols, fmt, row);
+      out.set(row, i * cols);
+    }
+    return s;
+  }
+
+  qmatmul(x: Storage, q: Storage, scales: Storage, m: number, k: number, n: number, fmt: QuantFormat): Storage {
+    const [s, out] = this.alloc(m * n);
+    const a = sto(x);
+    const w = words(q);
+    const sc = sto(scales);
+    const row = new Float32Array(k);
+    for (let j = 0; j < n; j++) {
+      dequantRow(w, sc, j, k, fmt, row);
+      for (let i = 0; i < m; i++) {
+        let acc = 0;
+        for (let t = 0; t < k; t++) acc += a[i * k + t] * row[t];
+        out[i * n + j] = acc;
       }
     }
     return s;

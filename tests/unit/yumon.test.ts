@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import * as hf from "../../src/index.ts";
-import { type Yumon, type YumonConfig, argmax, fromStateDict, generate, promptIds } from "../../examples/yumon/model.ts";
+import { type Yumon, type YumonConfig, argmax, fromStateDict, generate, promptIds, weightsFile } from "../../examples/yumon/model.ts";
 
 /**
  * The Yumon decoder port against PyTorch (scripts/yumon_reference.py). Needs the checkpoint
@@ -39,7 +39,7 @@ describe.skipIf(!have)("yumon decoder (CPU) vs PyTorch", () => {
     const tokenizer = hf.text.Tokenizer.fromJSON(fs.readFileSync(file("tokenizer.json"), "utf8"));
     const weights = hf.io.loadTorch(fs.readFileSync(file("model.pt")));
     const t1 = performance.now();
-    yumon = { config, tokenizer, model: fromStateDict(config, weights) };
+    yumon = { config, tokenizer, variant: "f32", fileBytes: 0, model: fromStateDict(config, weights) };
     console.log(`[yumon] read model.pt in ${(t1 - t0).toFixed(0)} ms, built + loaded in ${(performance.now() - t1).toFixed(0)} ms, ${yumon.model.numParameters()} params`);
   }, 120_000);
 
@@ -81,3 +81,46 @@ describe.skipIf(!have)("yumon decoder (CPU) vs PyTorch", () => {
     expect(out.text).toBe(g.text);
   }, 300_000);
 });
+
+interface QuantReference {
+  logits: { tokens: number[]; logits: number[][] }[];
+  greedy: { prompt: string; promptIds: number[]; ids: number[]; text: string }[];
+}
+
+for (const variant of ["int8", "int4"] as const) {
+  const haveQ = have && fs.existsSync(file(`reference-${variant}.json`)) && fs.existsSync(file(weightsFile(variant)));
+  // PyTorch ran the same dequantized weights, so the kernels must match it as closely as f32 does.
+  describe.skipIf(!haveQ)(`yumon decoder ${variant} (CPU) vs PyTorch on the dequantized weights`, () => {
+    let ref: QuantReference;
+    let yumon: Yumon;
+
+    beforeAll(async () => {
+      await hf.init({ backend: "cpu" });
+      ref = JSON.parse(fs.readFileSync(file(`reference-${variant}.json`), "utf8"));
+      const config = JSON.parse(fs.readFileSync(file("config.json"), "utf8")).model as YumonConfig;
+      const tokenizer = hf.text.Tokenizer.fromJSON(fs.readFileSync(file("tokenizer.json"), "utf8"));
+      const bytes = fs.readFileSync(file(weightsFile(variant)));
+      yumon = { config, tokenizer, variant, fileBytes: bytes.length, model: fromStateDict(config, hf.io.loadSafetensors(bytes)) };
+      expect(yumon.model.blocks[0].q).toBeInstanceOf(hf.nn.QLinear);
+      expect(yumon.model.embedding).toBeInstanceOf(hf.nn.QEmbedding);
+    }, 120_000);
+
+    it("matches PyTorch logits", () => {
+      for (const [n, c] of ref.logits.entries()) {
+        const logits = hf.scope(() => hf.noGrad(() => yumon.model.logits(hf.tensor(Float32Array.from(c.tokens), [1, c.tokens.length])).dataSync()));
+        const err = maxErr(logits, c.logits);
+        const agree = c.logits.filter((row, i) => argmax(logits.subarray(i * row.length, (i + 1) * row.length)) === argmax(Float32Array.from(row))).length;
+        console.log(`[yumon ${variant}] case ${n}: max |logit err| ${err.toExponential(2)}, argmax agrees ${agree}/${c.tokens.length}`);
+        expect(err).toBeLessThan(1e-4);
+        expect(agree).toBe(c.tokens.length);
+      }
+    }, 120_000);
+
+    it("greedy decoding reproduces PyTorch's text", async () => {
+      const g = ref.greedy[0];
+      const out = await generate(yumon, g.promptIds, { maxTokens: GREEDY_TOKENS, temperature: 0 });
+      console.log(`[yumon ${variant}] "${g.prompt}" -> "${out.text}"`);
+      expect(out.ids).toEqual(g.ids);
+    }, 300_000);
+  });
+}

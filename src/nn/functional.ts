@@ -1,7 +1,6 @@
 import { noGrad } from "../engine.ts";
-import { type Tensor, tensor } from "../tensor.ts";
-
-export { linear } from "../tensor.ts";
+import { QTensor, qembedding, qlinear } from "../quant/core.ts";
+import { type Tensor, linear as linearF32, tensor } from "../tensor.ts";
 
 export type Reduction = "mean" | "sum" | "none";
 
@@ -14,8 +13,14 @@ export const sigmoid = (x: Tensor) => x.sigmoid();
 export const tanh = (x: Tensor) => x.tanh();
 export const silu = (x: Tensor) => x.mul(x.sigmoid());
 
-/** Rows of `weight` [num, dim] for integer ids of any shape -> [...ids.shape, dim]. */
-export function embedding(ids: Tensor, weight: Tensor): Tensor {
+/** y = x @ weightᵀ + bias, weight [out, in] (f32 or quantized). */
+export function linear(x: Tensor, weight: Tensor | QTensor, bias?: Tensor | null): Tensor {
+  return weight instanceof QTensor ? qlinear(x, weight, bias) : linearF32(x, weight, bias);
+}
+
+/** Rows of `weight` [num, dim] (f32 or quantized) for integer ids of any shape -> [...ids.shape, dim]. */
+export function embedding(ids: Tensor, weight: Tensor | QTensor): Tensor {
+  if (weight instanceof QTensor) return qembedding(ids, weight);
   const flat = ids.rank === 1 ? ids : ids.reshape([-1]);
   const rows = weight.indexSelect(0, flat);
   return ids.rank === 1 ? rows : rows.reshape([...ids.shape, weight.shape[1]]);

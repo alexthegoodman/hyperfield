@@ -8,7 +8,7 @@ export { scope, keep, noGrad, isGradEnabled, getBackend, useBackend } from "./en
 export { Rng, manualSeed, randn, rand, uniform } from "./random.ts";
 export type { RandomOptions } from "./random.ts";
 export type { Shape } from "./shape.ts";
-export type { Backend, BackendStats, Storage } from "./backend/types.ts";
+export type { Backend, BackendStats, QuantFormat, Storage } from "./backend/types.ts";
 export { CpuBackend } from "./backend/cpu.ts";
 export { WebGpuBackend } from "./backend/webgpu.ts";
 export * as nn from "./nn/index.ts";
@@ -16,6 +16,7 @@ export * as optim from "./optim.ts";
 export * as data from "./data/index.ts";
 export * as io from "./io/index.ts";
 export * as text from "./text/index.ts";
+export * as quant from "./quant/index.ts";
 export { Metrics } from "./metrics.ts";
 export type { MetricPoint, MetricsListener } from "./metrics.ts";
 

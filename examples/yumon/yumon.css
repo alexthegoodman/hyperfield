@@ -15,3 +15,18 @@
 .candidates .tok { font-family: ui-monospace, monospace; white-space: pre; overflow: hidden; text-overflow: ellipsis; }
 .candidates .bar { height: 8px; border-radius: 4px; background: var(--accent); justify-self: start; }
 .candidates .p { text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); }
+.summary { width: 100%; border-collapse: collapse; font-size: 13px; font-variant-numeric: tabular-nums; margin-bottom: 6px; display: block; overflow-x: auto; }
+.summary th, .summary td { padding: 6px 10px; border-bottom: 1px solid var(--border); text-align: right; white-space: nowrap; }
+.summary th:first-child, .summary td:first-child { text-align: left; }
+.summary th { font-weight: 600; color: var(--muted); }
+.replies { display: grid; gap: 12px; margin-top: 14px; }
+.compare-card { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+.compare-card h3 { margin: 0 0 8px; font-size: 14px; }
+.compare-grid { display: grid; grid-template-columns: 7.5em repeat(3, minmax(0, 1fr)); gap: 6px 12px; font-size: 13px; }
+.compare-grid .col-head, .compare-grid .row-head { color: var(--muted); font-size: 12px; }
+.compare-grid .reply { overflow-wrap: anywhere; white-space: pre-wrap; }
+@media (max-width: 720px) {
+  .compare-grid { grid-template-columns: minmax(0, 1fr); }
+  .compare-grid .col-head { display: none; }
+  .compare-grid .reply::before { content: attr(data-key) " - "; color: var(--muted); font-size: 12px; }
+}

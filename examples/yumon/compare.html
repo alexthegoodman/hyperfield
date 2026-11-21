@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Yumon Quantization</title>
+    <link rel="stylesheet" href="/examples/style.css" />
+    <link rel="stylesheet" href="/examples/yumon/yumon.css" />
+  </head>
+  <body>
+    <header>
+      <h1>Hyperfield <span>Yumon f32 / int8 / int4</span></h1>
+      <div class="backend">
+        <span id="adapter" class="muted"></span>
+        <a href="/examples/yumon/">chat</a>
+      </div>
+    </header>
+
+    <main>
+      <section id="compare">
+        <div class="section-head">
+          <h2>Quantization</h2>
+          <p class="muted">The same checkpoint as f32 (<code>model.pt</code>) and as weight-only int8 / int4 (<code>npm run quantize:yumon</code>), all loaded at once and given the same prompts.</p>
+          <span id="status" class="status" data-status="idle"></span>
+        </div>
+        <table id="summary" class="summary">
+          <thead>
+            <tr>
+              <th>weights</th><th>file</th><th>on device</th><th>load</th><th>ms/token</th>
+              <th title="mean cross entropy on the held-out split">held-out loss</th><th>perplexity</th><th title="argmax = target">top-1</th>
+              <th title="argmax matches the f32 model">argmax = f32</th><th title="mean KL(f32 || variant) per token">KL from f32</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+        <p id="eval-note" class="muted"></p>
+        <div id="replies" class="replies"></div>
+      </section>
+    </main>
+    <script type="module" src="/examples/yumon/compare.ts"></script>
+  </body>
+</html>

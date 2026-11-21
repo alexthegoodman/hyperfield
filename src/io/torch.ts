@@ -1,4 +1,5 @@
-import type { StateDict } from "../nn/module.ts";
+import type { TensorEntry } from "../nn/module.ts";
+import { bf16ToF32, f16ToF32 } from "./dtype.ts";
 import { readZip } from "./zip.ts";
 
 /**
@@ -72,8 +73,8 @@ export interface LoadTorchOptions {
  * Tensors of a `torch.save` file as a flat state dict. Nested dicts are flattened with dotted
  * keys, so `torch.save({"model": sd, "step": 3})` gives "model.embedding.weight", ...
  */
-export function loadTorch(bytes: ArrayBuffer | Uint8Array, { prefix = "" }: LoadTorchOptions = {}): StateDict {
-  const out: StateDict = {};
+export function loadTorch(bytes: ArrayBuffer | Uint8Array, { prefix = "" }: LoadTorchOptions = {}): Record<string, TensorEntry> {
+  const out: Record<string, TensorEntry> = {};
   const walk = (v: unknown, path: string) => {
     if (isTorchTensor(v)) {
       if (path.startsWith(prefix)) out[path.slice(prefix.length)] = { shape: v.shape, data: v.data };
@@ -145,8 +146,8 @@ function rebuildTensor(bytes: Uint8Array, dtype: TorchDtype, offset: number, sha
     switch (dtype) {
       case "float32": return view.getFloat32(at, true);
       case "float64": return view.getFloat64(at, true);
-      case "float16": return f16(view.getUint16(at, true));
-      case "bfloat16": return bf16(view.getUint16(at, true));
+      case "float16": return f16ToF32(view.getUint16(at, true));
+      case "bfloat16": return bf16ToF32(view.getUint16(at, true));
       case "int64": return Number(view.getBigInt64(at, true));
       case "int32": return view.getInt32(at, true);
       case "int16": return view.getInt16(at, true);
@@ -166,23 +167,6 @@ function rebuildTensor(bytes: Uint8Array, dtype: TorchDtype, offset: number, sha
     out[i] = read(el);
   }
   return new TensorValue(dtype, shape, out);
-}
-
-const f32Box = new Float32Array(1);
-const u32Box = new Uint32Array(f32Box.buffer);
-
-function bf16(bits: number): number {
-  u32Box[0] = bits << 16;
-  return f32Box[0];
-}
-
-function f16(h: number): number {
-  const sign = h & 0x8000 ? -1 : 1;
-  const exp = (h >> 10) & 0x1f;
-  const frac = h & 0x3ff;
-  if (exp === 0) return sign * 2 ** -14 * (frac / 1024);
-  if (exp === 31) return frac ? NaN : sign * Infinity;
-  return sign * 2 ** (exp - 15) * (1 + frac / 1024);
 }
 
 // ---- pickle ------------------------------------------------------------------------------

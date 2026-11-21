@@ -546,7 +546,8 @@ function matmulRaw(a: Tensor, b: Tensor, transA: boolean, transB: boolean): Tens
   return out;
 }
 
-function record(out: Tensor, op: string, inputs: Tensor[], backward: GradFn | null): Tensor {
+/** @internal - attach a backward function to `out` when grad mode is on and an input needs it. */
+export function record(out: Tensor, op: string, inputs: Tensor[], backward: GradFn | null): Tensor {
   if (backward && isGradEnabled() && inputs.some((t) => t.requiresGrad)) {
     out.requiresGrad = true;
     out._node = { inputs, backward, op };

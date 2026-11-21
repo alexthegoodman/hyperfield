@@ -37,6 +37,9 @@ const EPS = 1e-6;
 const ROPE_THETA = 10_000;
 
 const linear = (i: number, o: number) => new nn.Linear(i, o, { bias: false });
+/** Linear layers become QLinear when a quantized checkpoint is loaded. */
+type Lin = hf.nn.Linear | hf.nn.QLinear;
+type Emb = hf.nn.Embedding | hf.nn.QEmbedding;
 
 /**
  * RoPE on interleaved pairs (x[2i], x[2i+1]), as x * cos + rot(x) * sin. rot swaps each pair
@@ -84,9 +87,9 @@ class Rope extends nn.Module {
 }
 
 class SwiGLU extends nn.Module {
-  readonly w1: hf.nn.Linear;
-  readonly w3: hf.nn.Linear;
-  readonly w2: hf.nn.Linear;
+  readonly w1: Lin;
+  readonly w3: Lin;
+  readonly w2: Lin;
   constructor(dIn: number, hidden: number, dOut: number) {
     super();
     this.w1 = linear(dIn, hidden);
@@ -101,12 +104,12 @@ class SwiGLU extends nn.Module {
 class Block extends nn.Module<[Tensor, Rope], Tensor> {
   readonly heads: number;
   readonly attn_norm: hf.nn.RMSNorm;
-  readonly q: hf.nn.Linear;
-  readonly k: hf.nn.Linear;
-  readonly v: hf.nn.Linear;
-  readonly o: hf.nn.Linear;
+  readonly q: Lin;
+  readonly k: Lin;
+  readonly v: Lin;
+  readonly o: Lin;
   readonly ffn_norm: hf.nn.RMSNorm;
-  readonly gate: hf.nn.Linear | null;
+  readonly gate: Lin | null;
   readonly jl: hf.nn.Buffer | null;
   readonly mlp: SwiGLU;
 
@@ -160,9 +163,9 @@ class Ngram extends nn.Module {
   readonly h: number;
   readonly dh: number;
   readonly centroids: hf.nn.Parameter;
-  readonly bigrams: hf.nn.Embedding;
+  readonly bigrams: Emb;
   readonly norm: hf.nn.RMSNorm;
-  readonly out: hf.nn.Linear;
+  readonly out: Lin;
 
   constructor(cfg: NgramConfig, width: number) {
     super();
@@ -211,13 +214,13 @@ export interface ForwardOptions {
 
 export class YumonDec extends nn.Module<Tensor, Tensor> {
   readonly cfg: YumonConfig;
-  readonly embedding: hf.nn.Embedding;
-  readonly embed_in: hf.nn.Linear | null;
+  readonly embedding: Emb;
+  readonly embed_in: Lin | null;
   readonly blocks: Block[];
   readonly ngram: Ngram[];
   readonly norm: hf.nn.RMSNorm;
-  readonly head_down: hf.nn.Linear | null;
-  readonly token_head: hf.nn.Linear | null;
+  readonly head_down: Lin | null;
+  readonly token_head: Lin | null;
   readonly rope: Rope;
 
   constructor(cfg: YumonConfig) {
@@ -258,7 +261,7 @@ export class YumonDec extends nn.Module<Tensor, Tensor> {
     onStage?.("norm", x);
     if (this.token_head) return this.token_head.call(x);
     if (this.head_down) x = this.head_down.call(x);
-    return hf.linear(x, this.embedding.weight);
+    return nn.F.linear(x, this.embedding.weight); // tied (and possibly quantized) table
   }
 
   /** `forward` with options (Module.call only passes the input). */
@@ -273,21 +276,39 @@ export const EOS = 2;
 /** samples.rs LANGUAGE_SEPARATOR. */
 export const SEPARATOR = "\nYumon: ";
 
+/** f32 (model.pt) or the quantized copies from `npm run quantize:yumon`. */
+export type Variant = "f32" | "int8" | "int4";
+export const VARIANTS: Variant[] = ["f32", "int8", "int4"];
+
+export function weightsFile(variant: Variant): string {
+  return variant === "f32" ? "model.pt" : `model-${variant}.safetensors`;
+}
+
 /** Everything needed to chat with a checkpoint directory (model.pt, config.json, tokenizer.json). */
 export interface Yumon {
   model: YumonDec;
   tokenizer: hf.text.Tokenizer;
   config: YumonConfig;
+  variant: Variant;
+  /** Size of the weights file. */
+  fileBytes: number;
 }
 
-export async function loadYumon(baseUrl: string): Promise<Yumon> {
+export async function loadYumon(baseUrl: string, variant: Variant = "f32"): Promise<Yumon> {
   const base = baseUrl.endsWith("/") ? baseUrl : baseUrl + "/";
-  const [config, tokenizer, weights] = await Promise.all([
+  const url = base + weightsFile(variant);
+  const [config, tokenizer, bytes] = await Promise.all([
     fetch(base + "config.json").then((r) => r.json()).then((c) => c.model as YumonConfig),
     hf.text.Tokenizer.fromUrl(base + "tokenizer.json"),
-    hf.io.fetchTorch(base + "model.pt"),
+    hf.data.fetchBytes(url),
   ]);
-  return { config, tokenizer, model: fromStateDict(config, weights) };
+  const weights = variant === "f32" ? hf.io.loadTorch(bytes) : hf.io.loadSafetensors(bytes);
+  return { config, tokenizer, variant, fileBytes: bytes.byteLength, model: fromStateDict(config, weights) };
+}
+
+/** Bytes the weights occupy on the backend (quantized: packed ints + f32 scales). */
+export function weightBytes(model: hf.nn.Module<any, any>): number {
+  return model.namedState().reduce((n, [, t]) => n + (t instanceof hf.quant.QTensor ? t.byteSize : t.size * 4), 0);
 }
 
 export function fromStateDict(config: YumonConfig, weights: hf.nn.StateDict): YumonDec {

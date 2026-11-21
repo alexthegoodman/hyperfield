@@ -314,3 +314,74 @@ fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: ve
   }
   if (row < M && col < N) { out[(t * M + row) * N + col] = acc; }
 }`;
+
+/** Element `e` (row-major) of a quantized matrix: `q` packed words, `s` scales, `group` from info. */
+function dequantFn(bits: number): string {
+  const per = 32 / bits;
+  return /* wgsl */ `
+fn dq(e: u32, group: u32) -> f32 {
+  // extractBits on i32 sign-extends the lane.
+  let v = extractBits(bitcast<i32>(q[e / ${per}u]), (e % ${per}u) * ${bits}u, ${bits}u);
+  return f32(v) * s[e / group];
+}`;
+}
+
+/** info: [total, rows, cols, groupSize]; q packed [rows, cols], b = index[n], s scales. */
+export function qgatherKernel(bits: number): string {
+  return /* wgsl */ `
+@group(0) @binding(0) var<storage, read> info: array<u32>;
+@group(0) @binding(1) var<storage, read> q: array<u32>;
+@group(0) @binding(3) var<storage, read> b: array<f32>;
+@group(0) @binding(4) var<storage, read> s: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out: array<f32>;
+${LINEAR_ID}
+${dequantFn(bits)}
+@compute @workgroup_size(${WG})
+fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
+  let i = linearId(gid, nwg);
+  if (i >= info[0]) { return; }
+  let rows = info[1]; let cols = info[2];
+  let r = i32(round(b[i / cols]));
+  if (r < 0 || u32(r) >= rows) { out[i] = 0.0; return; }
+  out[i] = dq(u32(r) * cols + i % cols, info[3]);
+}`;
+}
+
+/**
+ * info: [m, k, n, groupSize]; out[m, n] = x[m, k] @ W[n, k]ᵀ with W quantized. Same tiling as
+ * MATMUL; each thread loads W along k (contiguous in memory) and stores it transposed.
+ */
+export function qmatmulKernel(bits: number): string {
+  return /* wgsl */ `
+@group(0) @binding(0) var<storage, read> info: array<u32>;
+@group(0) @binding(1) var<storage, read> x: array<f32>;
+@group(0) @binding(3) var<storage, read> q: array<u32>;
+@group(0) @binding(4) var<storage, read> s: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out: array<f32>;
+var<workgroup> As: array<f32, ${TILE * TILE}>;
+var<workgroup> Bs: array<f32, ${TILE * TILE}>;
+${dequantFn(bits)}
+@compute @workgroup_size(${TILE}, ${TILE})
+fn main(@builtin(workgroup_id) wid: vec3u, @builtin(local_invocation_id) lid: vec3u) {
+  let M = info[0]; let K = info[1]; let N = info[2]; let group = info[3];
+  let row = wid.y * ${TILE}u + lid.y;
+  let col = wid.x * ${TILE}u + lid.x;
+  let wRow = wid.x * ${TILE}u + lid.y;
+  var acc = 0.0;
+  for (var k0 = 0u; k0 < K; k0 += ${TILE}u) {
+    let kk = k0 + lid.x;
+    var av = 0.0;
+    if (row < M && kk < K) { av = x[row * K + kk]; }
+    As[lid.y * ${TILE}u + lid.x] = av;
+    var bv = 0.0;
+    if (wRow < N && kk < K) { bv = dq(wRow * K + kk, group); }
+    Bs[lid.x * ${TILE}u + lid.y] = bv;
+    workgroupBarrier();
+    for (var k = 0u; k < ${TILE}u; k++) {
+      acc += As[lid.y * ${TILE}u + k] * Bs[k * ${TILE}u + lid.x];
+    }
+    workgroupBarrier();
+  }
+  if (row < M && col < N) { out[row * N + col] = acc; }
+}`;
+}

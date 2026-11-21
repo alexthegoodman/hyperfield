@@ -4,7 +4,7 @@
  * collapsing happen above this line), so a new backend only has to implement these kernels.
  */
 
-/** Opaque handle to a backend's flat f32 buffer. */
+/** Opaque handle to a backend's flat buffer of 32-bit values (f32, or raw u32 words). */
 export interface Storage {
   readonly size: number;
 }
@@ -30,6 +30,17 @@ export interface MatmulDims {
   bStrides: [number, number, number];
 }
 
+/**
+ * Weight-only quantization of a [rows, cols] matrix: signed `bits`-bit integers packed
+ * little-endian into u32 words (lane j of a word holds element j, low bits first), times one
+ * f32 scale per `groupSize` consecutive values of a row. Rows start on a word boundary
+ * (cols % (32 / bits) === 0) and groups never straddle rows (cols % groupSize === 0).
+ */
+export interface QuantFormat {
+  bits: 4 | 8;
+  groupSize: number;
+}
+
 export interface BackendStats {
   /** Storages handed out and not yet released. */
   liveStorages: number;
@@ -44,6 +55,8 @@ export interface Backend {
   readonly name: string;
 
   upload(data: Float32Array): Storage;
+  /** Raw 32-bit words (packed quantized weights). `read` returns them bit for bit. */
+  uploadU32(words: Uint32Array): Storage;
   fill(size: number, value: number): Storage;
   read(s: Storage): Promise<Float32Array>;
   /** Only backends with host-visible memory (CPU) implement this. */
@@ -70,6 +83,13 @@ export interface Backend {
    * `index[n]` (integer-valued f32). Out-of-range indices give zeros.
    */
   gather(a: Storage, index: Storage, outer: number, dim: number, inner: number, n: number): Storage;
+  /**
+   * Dequantized rows of a quantized [rows, cols] matrix: out[i, j] = W[index[i], j] for
+   * `index[n]`. Out-of-range indices give zeros.
+   */
+  qgather(q: Storage, scales: Storage, index: Storage, rows: number, cols: number, n: number, fmt: QuantFormat): Storage;
+  /** out[m, n] = sum_k x[m, k] * W[n, k], x contiguous [m, k], W a quantized [n, k] matrix. */
+  qmatmul(x: Storage, q: Storage, scales: Storage, m: number, k: number, n: number, fmt: QuantFormat): Storage;
 
   /** Submit queued work. No-op for synchronous backends. */
   flush(): void;
