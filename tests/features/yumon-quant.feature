@@ -12,7 +12,7 @@ Feature: Quantized Yumon weights (int8, int4) next to f32
     And I save a screenshot of the comparison as "yumon-quant-webgpu"
 
   Scenario: The chat page runs the int4 weights
-    Given the Yumon page is open with "backend=webgpu&quant=int4&temperature=0&max=40&prompt=What is the universe?&prompt=Tell me about friendship."
+    Given the Yumon page is open with "backend=webgpu&quant=int4&memory=0&temperature=0&max=40&prompt=What is the universe?&prompt=Tell me about friendship."
     When I click Load model
     And Yumon has answered 2 prompts
     Then every reply matches the PyTorch "int4" greedy reference

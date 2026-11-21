@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import * as hf from "../../src/index.ts";
-import { type Yumon, type YumonConfig, argmax, fromStateDict, generate, promptIds, weightsFile } from "../../examples/yumon/model.ts";
+import { BOS, type Yumon, type YumonConfig, argmax, chatPromptIds, cleanReply, decodeText, fromStateDict, generate, promptIds, replyReserve, weightsFile } from "../../examples/yumon/model.ts";
 
 /**
  * The Yumon decoder port against PyTorch (scripts/yumon_reference.py). Needs the checkpoint
@@ -156,3 +156,63 @@ for (const variant of ["int8", "int4"] as const) {
     }, 300_000);
   });
 }
+
+describe("yumon chat reply cleanup (yumon_portal.rs parse_chat_response_loose)", () => {
+  it("cuts the reply where the next turn starts", () => {
+    expect(cleanReply("hello there.\nHuman: and you?\nYumon: me")).toBe("hello there.");
+    expect(cleanReply("hi!\nperson: ok")).toBe("hi!");
+    expect(cleanReply("sure.\nhuman: what?")).toBe("sure."); // the tokenizer lowercases
+  });
+  it("drops a leading label, stray markers and outer quotes", () => {
+    expect(cleanReply('reply: "i am fine"')).toBe("i am fine");
+    expect(cleanReply("Yumon: “hello”")).toBe("hello");
+    expect(cleanReply("sure thing\nCHOSEN: x")).toBe("sure thing");
+  });
+  it("keeps text that is only quotes rather than emptying it", () => {
+    expect(cleanReply('""')).toBe('""');
+    expect(cleanReply("  ")).toBe("");
+  });
+});
+
+const haveTok = fs.existsSync(file("tokenizer.json"));
+describe.skipIf(!haveTok)("yumon chat prompt (yumon_portal.rs chat_prompt)", () => {
+  const CONTEXT = 256;
+  let tok: hf.text.Tokenizer;
+  beforeAll(() => {
+    tok = hf.text.Tokenizer.fromJSON(fs.readFileSync(file("tokenizer.json"), "utf8"));
+  });
+  const text = (ids: number[]) => decodeText(tok, ids);
+
+  it("with no memories is the single-turn prompt", () => {
+    expect(chatPromptIds(tok, "How do plants grow?", [], CONTEXT).ids).toEqual(promptIds(tok, "How do plants grow?"));
+  });
+
+  it("lays earlier turns out oldest first, before the message", () => {
+    const memories = [
+      { human: "hi", yumon: "hello!" },
+      { human: "how are you?", yumon: "good." },
+    ];
+    const chat = chatPromptIds(tok, "bye", memories, CONTEXT);
+    expect(chat.memories).toBe(2);
+    expect(chat.ids[0]).toBe(BOS);
+    expect(text(chat.ids)).toBe("human: hi\nyumon: hello!\nhuman: how are you?\nyumon: good.\nhuman: bye\nyumon: ");
+  });
+
+  it("keeps the newest turns that fit and leaves room for the reply", () => {
+    const old = { human: "an old memory with many words. ".repeat(40), yumon: "ok" };
+    const memories = [old, { human: "recent", yumon: "yes" }];
+    const chat = chatPromptIds(tok, "now", memories, CONTEXT);
+    expect(chat.memories).toBe(1);
+    expect(text(chat.ids)).toBe("human: recent\nyumon: yes\nhuman: now\nyumon: ");
+    expect(chat.ids.length).toBeLessThanOrEqual(CONTEXT - replyReserve(CONTEXT));
+  });
+
+  it("shortens a message that cannot fit, and refuses one that is empty", () => {
+    const long = Array.from({ length: 400 }, (_, i) => `word${i}`).join(" ");
+    const chat = chatPromptIds(tok, long, [], CONTEXT);
+    expect(long.startsWith(chat.message)).toBe(true);
+    expect(chat.message.length).toBeLessThan(long.length);
+    expect(chat.ids.length).toBeLessThanOrEqual(CONTEXT - replyReserve(CONTEXT));
+    expect(() => chatPromptIds(tok, "   ", [], CONTEXT)).toThrow(/cannot fit/);
+  });
+});

@@ -357,9 +357,104 @@ export function fromStateDict(config: YumonConfig, weights: hf.nn.StateDict): Yu
   return model;
 }
 
+/** samples.rs human_prefix_for (non-Yumon-Talk tokenizers). */
+export const HUMAN = "Human: ";
+
 /** [BOS] "Human: <prompt>" SEPARATOR, the way the training cache lays out a turn. */
 export function promptIds(tok: hf.text.Tokenizer, prompt: string): number[] {
-  return [BOS, ...tok.encode("Human: " + prompt, { addSpecialTokens: false }), ...tok.encode(SEPARATOR, { addSpecialTokens: false })];
+  return [BOS, ...tok.encode(HUMAN + prompt, { addSpecialTokens: false }), ...tok.encode(SEPARATOR, { addSpecialTokens: false })];
+}
+
+/**
+ * Text of `ids` without PAD/BOS/EOS. "\n", ":", "," and the brackets are special tokens in this
+ * vocabulary, so skipSpecialTokens would drop them too.
+ */
+export function decodeText(tok: hf.text.Tokenizer, ids: number[]): string {
+  return tok.decode(ids.filter((t) => t > EOS), { skipSpecialTokens: false });
+}
+
+/** One complete earlier exchange. */
+export interface Memory {
+  human: string;
+  yumon: string;
+}
+
+export interface ChatPrompt {
+  ids: number[];
+  /** The message as sent (shortened when it did not fit). */
+  message: string;
+  /** How many of the memories made it in, newest first. */
+  memories: number;
+}
+
+/** Tokens kept free for the reply (incl. EOS), like yumon_portal.rs chat_prompt. */
+export const replyReserve = (context: number) => Math.min(256, Math.max(8, Math.floor(context / 4)));
+
+/**
+ * yumon_portal.rs chat_prompt + samples.rs language_prompt: earlier turns as
+ * "Human: ..\nYumon: ..\n" before the message, adding the newest first until the context minus
+ * BOS, separator and the reply reserve is full, then laid out oldest first. A message too long
+ * on its own is cut from the end; one that cannot fit at all throws.
+ */
+export function chatPromptIds(tok: hf.text.Tokenizer, message: string, memories: Memory[], context: number): ChatPrompt {
+  const count = (s: string) => tok.encode(s, { addSpecialTokens: false }).length;
+  const sep = tok.encode(SEPARATOR, { addSpecialTokens: false });
+  const budget = context - 1 - sep.length - replyReserve(context);
+  if (budget <= count(HUMAN)) throw new Error("Checkpoint context is too short");
+  // Longest prefix (by code point) that fits; binary search instead of popping one char at a time.
+  const chars = [...message.trim()];
+  let [lo, hi] = [0, chars.length];
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    if (count(HUMAN + chars.slice(0, mid).join("")) <= budget) lo = mid;
+    else hi = mid - 1;
+  }
+  const fitted = chars.slice(0, lo).join("");
+  if (!fitted.trim()) throw new Error("Checkpoint context cannot fit your message");
+  const current = HUMAN + fitted;
+  let prompt = current;
+  let turns = "";
+  let used = 0;
+  for (let i = memories.length - 1; i >= 0; i--) {
+    const candidateTurns = `${HUMAN}${memories[i].human}${SEPARATOR}${memories[i].yumon}\n` + turns;
+    if (count(candidateTurns + current) > budget) break;
+    turns = candidateTurns;
+    prompt = turns + current;
+    used++;
+  }
+  return { ids: [BOS, ...tok.encode(prompt, { addSpecialTokens: false }), ...sep], message: fitted, memories: used };
+}
+
+/** Where a reply runs on into the next turn (the tokenizer lowercases, so both cases). */
+export const TURN_STOPS = ["\nHuman:", "\nhuman:", "\nperson:"];
+const NEXT_TURN = /\n(?:human|person):/i;
+const STRAY_MARKER = /\n(?:human|person|input|rejected|chosen):/i;
+
+function stripOuterQuotes(s: string): string {
+  let t = s.trim();
+  for (const [open, close] of [['"', '"'], ["“", "”"], ["'", "'"]]) {
+    if (t.startsWith(open)) t = t.slice(open.length);
+    if (t.endsWith(close)) t = t.slice(0, -close.length);
+  }
+  return t.trim();
+}
+
+/**
+ * yumon_portal.rs reply cleanup: cut at the next turn, then parse_chat_response_loose (drop a
+ * leading "reply:" / "speak:" / "yumon:" label, stray INPUT:/REJECTED:/CHOSEN: lines and outer quotes).
+ */
+export function cleanReply(raw: string): string {
+  let text = raw.split(NEXT_TURN)[0].trim();
+  const lower = text.toLowerCase();
+  for (const label of ["reply:", "speak:", "yumon:"]) {
+    const i = lower.indexOf(label);
+    if (i >= 0) {
+      text = text.slice(i + label.length);
+      break;
+    }
+  }
+  text = text.trim().split(STRAY_MARKER)[0].trim();
+  return stripOuterQuotes(text) || text;
 }
 
 export interface GenerateOptions {
@@ -372,6 +467,8 @@ export interface GenerateOptions {
   kvCache?: boolean;
   /** Called after each new token with the ids so far and the text. */
   onToken?: (ids: number[], text: string) => void;
+  /** End early once the text contains one of these (e.g. TURN_STOPS). */
+  stop?: string[];
 }
 
 export interface Generation {
@@ -387,11 +484,11 @@ export interface Generation {
  * step only the newest token; stepTimes[0] is that prefill.
  */
 export async function generate({ model, tokenizer }: Yumon, prompt: number[], opts: GenerateOptions = {}): Promise<Generation> {
-  const { maxTokens = 200, temperature = 0.9, topK = 10, rng = new hf.Rng(Date.now() >>> 0), kvCache = true, onToken } = opts;
+  const { maxTokens = 200, temperature = 0.9, topK = 10, rng = new hf.Rng(Date.now() >>> 0), kvCache = true, onToken, stop = [] } = opts;
   const ids = [...prompt];
   const out: number[] = [];
   const stepTimes: number[] = [];
-  const decode = () => tokenizer.decode(out.filter((t) => t > EOS), { skipSpecialTokens: false });
+  const decode = () => decodeText(tokenizer, out);
   using cache = new hf.nn.KVCache();
   for (let step = 0; step < maxTokens && ids.length < model.cfg.max_seq_len; step++) {
     const t0 = performance.now();
@@ -404,7 +501,9 @@ export async function generate({ model, tokenizer }: Yumon, prompt: number[], op
     if (next === PAD || next === EOS) break;
     ids.push(next);
     out.push(next);
-    onToken?.(out, decode());
+    const text = decode();
+    onToken?.(out, text);
+    if (stop.some((s) => text.includes(s))) break;
   }
   return { ids: out, text: decode(), stepTimes };
 }

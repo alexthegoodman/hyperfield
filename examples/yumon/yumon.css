@@ -5,6 +5,7 @@
 .transcript { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; align-content: start; min-height: 120px; }
 .transcript li { padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px; overflow-wrap: anywhere; white-space: pre-wrap; }
 .transcript li.human { background: var(--bg); }
+.transcript li.error { border-color: #e11d48; color: #e11d48; }
 .transcript li .who { display: block; font-size: 12px; color: var(--muted); margin-bottom: 2px; }
 .transcript li .meta { display: block; font-size: 12px; color: var(--muted); margin-top: 4px; font-variant-numeric: tabular-nums; }
 .panel { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }

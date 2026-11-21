@@ -1,18 +1,26 @@
 import * as hf from "../../src/index.ts";
-import { type Variant, type Yumon, generate, loadYumon, promptIds, topK, weightBytes, weightsFile } from "./model.ts";
+import { type Memory, TURN_STOPS, type Variant, type Yumon, chatPromptIds, cleanReply, decodeText, generate, loadYumon, topK, weightBytes, weightsFile } from "./model.ts";
 
 // Nothing is fetched until Load model is clicked. URL params drive the BDD tests:
-// ?backend=webgpu&quant=int4&kv=0&model=/models/yumon-pytorch-cp1/&prompt=How%20do%20plants%20grow%3F&temperature=0&seed=1
-// (prompts run once the first load finishes).
+// ?backend=webgpu&quant=int4&kv=0&memory=0&model=/models/yumon-pytorch-cp1/&prompt=How%20do%20plants%20grow%3F&temperature=0&seed=1
+// (prompts run once the first load finishes; memory=0 sends each prompt on its own).
 const params = new URLSearchParams(location.search);
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
 export interface Turn {
   prompt: string;
+  /** The reply as shown, after cleanReply. */
   reply: string;
+  /** The decoded generation before cleanup. */
+  raw: string;
   ids: number[];
   msPerToken: number;
   kvCache: boolean;
+  /** Earlier exchanges that went into the prompt. */
+  memories: number;
+  /** The full prompt sent (decoded, without BOS). */
+  promptText: string;
+  error?: string;
 }
 
 declare global {
@@ -27,6 +35,7 @@ backendSel.value = params.get("backend") ?? "auto";
 const variantSel = $<HTMLSelectElement>("variant");
 variantSel.value = params.get("quant") ?? "int8";
 $<HTMLInputElement>("kv-cache").checked = params.get("kv") !== "0";
+$<HTMLInputElement>("memory").checked = params.get("memory") !== "0";
 for (const [param, id] of [["temperature", "temperature"], ["topk", "topk"], ["max", "max-tokens"]]) {
   const v = params.get(param);
   if (v !== null) $<HTMLInputElement>(id).value = v;
@@ -37,6 +46,10 @@ let rng = new hf.Rng(Number(params.get("seed") ?? Date.now() >>> 0));
 /** What the loaded model was loaded with, to tell whether the selects changed since. */
 let loadedKey = "";
 const loadBtn = $<HTMLButtonElement>("load");
+const clearBtn = $<HTMLButtonElement>("clear");
+/** Complete exchanges of this conversation (failed turns are left out), oldest first. */
+let memories: Memory[] = [];
+let busy = false;
 const selectedKey = () => `${backendSel.value}:${variantSel.value}`;
 
 function setStatus(status: string, text: string): void {
@@ -103,7 +116,7 @@ function addTurn(who: "human" | "yumon", text: string): HTMLLIElement {
   li.className = who;
   const name = document.createElement("span");
   name.className = "who";
-  name.textContent = who === "human" ? "Human" : "Yumon";
+  name.textContent = who === "human" ? "You" : "Yumon";
   const body = document.createElement("span");
   body.className = "text";
   body.textContent = text;
@@ -132,40 +145,86 @@ async function showCandidates(m: Yumon, ids: number[], temperature: number): Pro
   }
 }
 
+function addMeta(li: HTMLElement, text: string): void {
+  const meta = document.createElement("span");
+  meta.className = "meta";
+  meta.textContent = text;
+  li.append(meta);
+}
+
+function setBusy(on: boolean): void {
+  busy = on;
+  $<HTMLButtonElement>("send").disabled = on || !yumon;
+  loadBtn.disabled = on;
+  clearBtn.disabled = on;
+}
+
 async function ask(prompt: string): Promise<void> {
   const m = yumon;
-  if (!m || !prompt.trim()) return;
-  const send = $<HTMLButtonElement>("send");
-  send.disabled = true;
+  if (!m || busy || !prompt.trim()) return;
+  setBusy(true);
   const temperature = Number($<HTMLInputElement>("temperature").value);
   const topk = Number($<HTMLInputElement>("topk").value);
   const maxTokens = Number($<HTMLInputElement>("max-tokens").value);
   const kvCache = $<HTMLInputElement>("kv-cache").checked;
-  addTurn("human", prompt);
+  const remember = $<HTMLInputElement>("memory").checked;
+  const human = addTurn("human", prompt.trim());
   const li = addTurn("yumon", "");
   const body = li.querySelector(".text")!;
-  setStatus("running", "thinking...");
+  setStatus("running", "Yumon is thinking...");
+  const turn: Turn = { prompt, reply: "", raw: "", ids: [], msPerToken: 0, kvCache, memories: 0, promptText: "" };
   try {
-    const ids = promptIds(m.tokenizer, prompt);
-    await showCandidates(m, ids, temperature);
-    const out = await generate(m, ids, { maxTokens, temperature, topK: topk, rng, kvCache, onToken: (_ids, text) => (body.textContent = text) });
-    body.textContent = out.text;
+    const chat = chatPromptIds(m.tokenizer, prompt, remember ? memories : [], m.config.max_seq_len);
+    turn.memories = chat.memories;
+    turn.promptText = decodeText(m.tokenizer, chat.ids);
+    if (chat.message !== prompt.trim()) {
+      human.querySelector(".text")!.textContent = chat.message;
+      addMeta(human, `shortened to fit the ${m.config.max_seq_len}-token context`);
+    }
+    await showCandidates(m, chat.ids, temperature);
+    const out = await generate(m, chat.ids, {
+      maxTokens,
+      temperature,
+      topK: topk,
+      rng,
+      kvCache,
+      stop: TURN_STOPS,
+      onToken: (_ids, text) => (body.textContent = cleanReply(text)),
+    });
+    turn.raw = out.text;
+    turn.ids = out.ids;
+    turn.reply = cleanReply(out.text);
     // The first step runs the whole prompt (the prefill), so it is left out of the rate.
     const steps = out.stepTimes.length > 1 ? out.stepTimes.slice(1) : out.stepTimes;
-    const msPerToken = (steps.reduce((a, b) => a + b, 0) / Math.max(1, steps.length)) * 1000;
-    const meta = document.createElement("span");
-    meta.className = "meta";
-    meta.textContent = `${out.ids.length} tokens · ${msPerToken.toFixed(1)} ms/token${kvCache ? "" : " (no KV cache)"} · ${temperature > 0 ? `temperature ${temperature}, top-${topk}` : "greedy"}`;
-    li.append(meta);
-    window.yumon.turns.push({ prompt, reply: out.text, ids: out.ids, msPerToken, kvCache });
-    setStatus("done", `${out.ids.length} tokens at ${msPerToken.toFixed(1)} ms/token`);
+    turn.msPerToken = (steps.reduce((a, b) => a + b, 0) / Math.max(1, steps.length)) * 1000;
+    if (!turn.reply) throw new Error("Yumon returned an empty reply");
+    body.textContent = turn.reply;
+    memories.push({ human: chat.message, yumon: turn.reply });
+    addMeta(
+      li,
+      `${out.ids.length} tokens · ${turn.msPerToken.toFixed(1)} ms/token${kvCache ? "" : " (no KV cache)"} · ` +
+        `${temperature > 0 ? `temperature ${temperature}, top-${topk}` : "greedy"} · ` +
+        (remember ? `remembered ${chat.memories} of ${memories.length - 1} earlier turns` : "memory off"),
+    );
+    setStatus("done", `${out.ids.length} tokens at ${turn.msPerToken.toFixed(1)} ms/token`);
   } catch (e) {
-    window.yumon.error = String(e);
-    setStatus("error", String(e));
-    throw e;
+    turn.error = e instanceof Error ? e.message : String(e);
+    li.className = "error";
+    li.querySelector(".who")!.textContent = "Error";
+    body.textContent = `Could not reply: ${turn.error}`;
+    setStatus("error", "Try sending your message again.");
   } finally {
-    send.disabled = false;
+    window.yumon.turns.push(turn);
+    setBusy(false);
   }
+}
+
+function clearChat(): void {
+  if (busy) return;
+  memories = [];
+  $("transcript").replaceChildren();
+  $("candidates").replaceChildren();
+  setStatus(yumon ? "ready" : "idle", yumon ? "Say hello to Yumon." : "not loaded");
 }
 
 function fail(e: unknown): void {
@@ -190,6 +249,7 @@ loadBtn.addEventListener("click", async () => {
     await ask(p);
   }
 });
+clearBtn.addEventListener("click", clearChat);
 backendSel.addEventListener("change", () => void describeSelection());
 variantSel.addEventListener("change", () => void describeSelection());
 $("ask").addEventListener("submit", (e) => {

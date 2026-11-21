@@ -89,6 +89,14 @@ npm run dev               # chat at http://localhost:5173/examples/yumon/
 The chat page downloads nothing until **Load model** is clicked (int8 by default, the button
 shows the file size from a HEAD request); the compare page waits for its button too.
 
+Chat follows Yumon Portal (`yumon-pet/src/bin/yumon_portal.rs`): earlier exchanges go into each
+prompt as `Human: ..\nYumon: ..\n`, newest first until the 256-token context minus a 64-token
+reply reserve is full (`chatPromptIds`); a message too long on its own is shortened. Replies stop
+at the next `\nhuman:` and are cleaned like the Portal's `parse_chat_response_loose`
+(`cleanReply`); failed or empty replies show as error bubbles and are not remembered. **Clear
+chat** forgets the conversation; **remember the conversation** (or `?memory=0`) turns memory off,
+which the PyTorch parity tests use. Memory lasts for the page session only.
+
 ### KV cache
 
 `generate` prefills the prompt once and then runs only the newest token, attending over the

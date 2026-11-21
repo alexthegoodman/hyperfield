@@ -55,6 +55,7 @@ When("Yumon has answered {int} prompts", async ({ page }, n: number) => {
     .poll(async () => page.evaluate(() => (window.yumon?.error ? Infinity : (window.yumon?.turns.length ?? 0))), { timeout: 9 * 60_000, intervals: [500] })
     .toBeGreaterThanOrEqual(n);
   expect(await page.evaluate(() => window.yumon.error ?? null)).toBeNull();
+  for (const t of await page.evaluate(() => window.yumon.turns)) expect(t.error ?? null, t.prompt).toBeNull();
 });
 
 Then("the page is running Yumon on the {string} backend", async ({ page }, backend: string) => {
@@ -68,7 +69,7 @@ Then("every reply matches the PyTorch greedy reference", async ({ page }) => {
     const g = ref.greedy.find((r) => r.prompt === t.prompt);
     expect(g, `no reference for ${t.prompt}`).toBeTruthy();
     expect(t.ids).toEqual(g!.ids);
-    expect(t.reply).toBe(g!.text);
+    expect(t.raw).toBe(g!.text);
   }
 });
 
@@ -89,6 +90,42 @@ Then("I record the Yumon result as {string}", async ({ page }, name: string) => 
   mkdirSync(OUT, { recursive: true });
   writeFileSync(`${OUT}/${name}.json`, JSON.stringify(r, null, 2));
   console.log(`[${name}]`, JSON.stringify(r));
+});
+
+Then("prompt {int} carries the {int} earlier exchange(s)", async ({ page }, n: number, k: number) => {
+  const turns = await page.evaluate(() => window.yumon.turns);
+  const t = turns[n - 1];
+  expect(t.memories).toBe(k);
+  // samples.rs language_prompt layout: earlier turns oldest first, then the message.
+  const want = turns.slice(n - 1 - k, n - 1).map((p) => `Human: ${p.prompt}\nYumon: ${p.reply}\n`).join("") + `Human: ${t.prompt}\nYumon: `;
+  expect(t.promptText).toBe(want.toLowerCase()); // the tokenizer lowercases
+});
+
+Then("the transcript shows {int} messages", async ({ page }, n: number) => {
+  await expect(page.locator("#transcript > li")).toHaveCount(n);
+  await expect(page.locator("#transcript > li.error")).toHaveCount(0);
+});
+
+When("I clear the chat", async ({ page }) => {
+  await page.locator("#clear").click();
+  await expect(page.locator("#transcript > li")).toHaveCount(0);
+});
+
+When("I send {string}", async ({ page }, text: string) => {
+  await page.locator("#prompt").fill(text);
+  await page.locator("#prompt").press("Enter");
+});
+
+When("I send a message of {int} words", async ({ page }, n: number) => {
+  await page.locator("#prompt").fill(Array.from({ length: n }, (_, i) => `word${i}`).join(" "));
+  await page.locator("#prompt").press("Enter");
+});
+
+Then("the last message was shortened to fit the context", async ({ page }) => {
+  await expect(page.locator("#transcript > li.human").last().locator(".meta")).toHaveText(/shortened to fit/);
+  const t = await page.evaluate(() => window.yumon.turns.at(-1)!);
+  expect(t.error ?? null).toBeNull();
+  expect(t.reply.trim().length).toBeGreaterThan(0);
 });
 
 Then("I save a screenshot of the Yumon chat as {string}", async ({ page }, name: string) => {
