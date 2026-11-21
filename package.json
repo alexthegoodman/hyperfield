@@ -1,15 +1,49 @@
 {
   "name": "hyperfield",
-  "private": true,
   "version": "0.0.0",
+  "description": "A lightweight, WebGPU-first machine learning library for TypeScript with a PyTorch-style API and built-in training visualizations.",
+  "license": "MIT",
+  "private": true,
   "type": "module",
+  "sideEffects": [
+    "./dist/viz.js",
+    "./src/viz/*.ts"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/types/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./viz": {
+      "types": "./dist/types/viz/index.d.ts",
+      "import": "./dist/viz.js"
+    }
+  },
+  "files": [
+    "dist",
+    "LICENSE",
+    "README.md"
+  ],
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
-    "preview": "vite preview"
+    "build:lib": "vite build --config vite.lib.config.ts && tsc -p tsconfig.lib.json && node scripts/fix-dts.mjs",
+    "preview": "vite preview",
+    "typecheck": "tsc",
+    "test": "vitest run --project unit",
+    "test:gpu": "vitest run --project gpu",
+    "test:bdd": "bddgen && playwright test",
+    "test:all": "npm run typecheck && npm run test && npm run test:gpu && npm run test:bdd",
+    "fetch:mnist": "node scripts/fetch-mnist.mjs"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.1",
+    "@vitest/browser-playwright": "^5.1.1",
+    "@webgpu/types": "^0.1.74",
+    "playwright": "^1.65.1",
+    "playwright-bdd": "^9.2.1",
     "typescript": "~7.0.2",
-    "vite": "^8.3.6"
+    "vite": "^8.3.6",
+    "vitest": "^5.1.1"
   }
 }

@@ -4,10 +4,56 @@
     <meta charset="UTF-8" />
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>hyperfield</title>
+    <title>Hyperfield Playground</title>
+    <link rel="stylesheet" href="/examples/style.css" />
   </head>
   <body>
-    <div id="app"></div>
-    <script type="module" src="/src/main.ts"></script>
+    <header>
+      <h1>Hyperfield <span>playground</span></h1>
+      <div class="backend">
+        <label>backend
+          <select id="backend">
+            <option value="auto">auto</option>
+            <option value="webgpu">webgpu</option>
+            <option value="cpu">cpu</option>
+          </select>
+        </label>
+        <span id="adapter" class="muted"></span>
+      </div>
+    </header>
+
+    <main>
+      <section id="xor">
+        <div class="section-head">
+          <h2>XOR</h2>
+          <p class="muted">2-8-1 MLP, tanh, sigmoid output, binary cross entropy, Adam.</p>
+          <button id="xor-run" type="button">Train</button>
+          <span id="xor-status" class="status" data-status="idle"></span>
+        </div>
+        <div class="grid">
+          <hf-line-chart id="xor-loss" title="loss" log-scale></hf-line-chart>
+          <hf-network id="xor-net" title="network (input 1, 0)"></hf-network>
+          <hf-heatmap id="xor-boundary" title="p(y = 1) over the input plane"></hf-heatmap>
+        </div>
+      </section>
+
+      <section id="mnist">
+        <div class="section-head">
+          <h2>MNIST</h2>
+          <p class="muted">784-128-10 MLP, ReLU, cross entropy, Adam, batch 64. Needs <code>npm run fetch:mnist</code>.</p>
+          <label>epochs <input id="mnist-epochs" type="number" min="1" max="20" value="1" /></label>
+          <button id="mnist-run" type="button">Train</button>
+          <span id="mnist-status" class="status" data-status="idle"></span>
+        </div>
+        <hf-progress id="mnist-progress"></hf-progress>
+        <div class="grid">
+          <hf-line-chart id="mnist-loss" title="loss" smoothing="0.9"></hf-line-chart>
+          <hf-line-chart id="mnist-acc" title="accuracy" smoothing="0.8"></hf-line-chart>
+          <hf-heatmap id="mnist-weights" title="first-layer weights (one tile per hidden unit)"></hf-heatmap>
+          <hf-network id="mnist-net" title="network (first test digit)"></hf-network>
+        </div>
+      </section>
+    </main>
+    <script type="module" src="/examples/main.ts"></script>
   </body>
 </html>
