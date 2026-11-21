@@ -12,6 +12,7 @@
     <header>
       <h1>Hyperfield <span>Yumon f32 / int8 / int4</span></h1>
       <div class="backend">
+        <button id="run" type="button">Load all three and compare</button>
         <span id="adapter" class="muted"></span>
         <a href="/examples/yumon/">chat</a>
       </div>
@@ -21,7 +22,7 @@
       <section id="compare">
         <div class="section-head">
           <h2>Quantization</h2>
-          <p class="muted">The same checkpoint as f32 (<code>model.pt</code>) and as weight-only int8 / int4 (<code>npm run quantize:yumon</code>), all loaded at once and given the same prompts.</p>
+          <p class="muted">The same checkpoint as f32 (<code>model.pt</code>) and as weight-only int8 / int4 (<code>npm run quantize:yumon</code>), all loaded at once and given the same prompts. Nothing is downloaded until you click the button.</p>
           <span id="status" class="status" data-status="idle"></span>
         </div>
         <table id="summary" class="summary">

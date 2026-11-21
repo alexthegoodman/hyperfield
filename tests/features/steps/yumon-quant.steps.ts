@@ -36,6 +36,11 @@ Given("the Yumon comparison page is open with {string}", async ({ page }, query:
   await page.goto(`/examples/yumon/compare.html?${new URLSearchParams(query)}`);
 });
 
+When("I start the comparison", async ({ page }) => {
+  await expect(page.locator("#run")).toHaveText(/\(\d+\.\d MB\)$/);
+  await page.locator("#run").click();
+});
+
 When("the comparison has finished", async ({ page }) => {
   await expect
     .poll(async () => page.evaluate(() => window.compare?.done || !!window.compare?.error), { timeout: 9 * 60_000, intervals: [1000] })

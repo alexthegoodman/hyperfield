@@ -50,7 +50,7 @@ i5-12500, Intel UHD Graphics 770 (integrated).
 
 Both backends classify the same 9441 test digits correctly after one epoch, and their final
 losses match to six significant figures. Bundle size: `dist/index.js` + its shared chunk is
-about 88 kB minified (26 kB gzip), and `dist/viz.js` is 20 kB (7 kB gzip).
+about 91 kB minified (27 kB gzip), and `dist/viz.js` is 20 kB (7 kB gzip).
 
 ## PyTorch checkpoints: the Yumon decoder
 
@@ -68,10 +68,10 @@ model.loadStateDict(weights); // strict: names and shapes match the PyTorch stat
 
 Checked against PyTorch 2.14.1 (CPU, fp32) by `scripts/yumon_reference.py`:
 
-| backend | max abs logit error | argmax agrees | greedy replies | ms/token (no KV cache) |
-| --- | --- | --- | --- | --- |
-| webgpu | 2.5e-5 | 48/48 positions | 3/3 identical (up to 40 tokens) | 21-28 |
-| cpu | 1.3e-5 | 48/48 positions | identical | 240-390 |
+| backend | max abs logit error | argmax agrees | greedy replies | ms/token, KV cache | without |
+| --- | --- | --- | --- | --- | --- |
+| webgpu | 2.5e-5 | 48/48 positions | 3/3 identical (up to 40 tokens) | 16-19 | 21-28 |
+| cpu | 1.3e-5 | 48/48 positions | identical | 21-32 | 240-390 |
 
 Same machine as above (i5-12500, UHD 770, Chrome 157). The reference logits are rounded to 5
 decimals, so errors near 1e-5 are at its resolution. Loading takes about 2 s (fetch, parse,
@@ -85,6 +85,31 @@ npm run link:yumon        # copies model.pt, config.json, tokenizer.json into pu
   --python-train ../yumon-pet/python-train --checkpoint public/models/yumon-pytorch-cp1
 npm run dev               # chat at http://localhost:5173/examples/yumon/
 ```
+
+The chat page downloads nothing until **Load model** is clicked (int8 by default, the button
+shows the file size from a HEAD request); the compare page waits for its button too.
+
+### KV cache
+
+`generate` prefills the prompt once and then runs only the newest token, attending over the
+keys / values cached from earlier steps (`hf.nn.KVCache`, appended with `hf.cat`). The model
+takes the cache as a forward option and offsets RoPE positions and the causal mask by its
+length; the N-Grammer layer also carries the last position's cluster ids, since its bigrams
+look one token back. Cached logits equal the full forward exactly (max diff 0 on both
+backends, for single steps and for multi-token chunks after the cache), and greedy replies
+are unchanged.
+
+```ts
+using cache = new hf.nn.KVCache();
+let logits = model.logits(promptIds, { cache, lastOnly: true }); // prefill
+logits = model.logits(nextId, { cache }); // [1, 1] -> one position of work
+```
+
+On the CPU backend this is the whole win (about 250 -> 22 ms/token). On WebGPU (UHD 770) a step
+drops only from 21-22 to 14-16 ms: a cached step still issues ~524 kernel launches, and at about
+30 us each the launches, not the math, are now the cost (a step and a 20-token prefill take the
+same time). Fewer launches through kernel fusion is the next lever. The **KV cache** checkbox on
+the chat page (or `?kv=0`) turns it off for comparison.
 
 ### int8 / int4
 
@@ -103,19 +128,19 @@ await hf.quant.quantize_(model, { bits: 8 }); // or convert a loaded model in pl
 
 `/examples/yumon/compare.html` loads all three and runs the same prompts, then scores the 110
 samples `train_dec.py` holds out of its training cache (7141 supervised tokens). WebGPU, same
-machine; ms/token is the greedy average over its six prompts with all three models loaded:
+machine; ms/token is the greedy average over its six prompts with all three models loaded (KV
+cache on; it moves by 1-2 ms between runs):
 
 | weights | file | on the GPU | held-out loss | perplexity | top-1 | argmax = f32 | KL from f32 | ms/token |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| f32 | 109.4 MB | 109.3 MB | 2.8264 | 16.88 | 48.8% | - | - | 27.0 |
-| int8 | 30.7 MB | 33.4 MB | 2.8261 | 16.88 | 48.8% | 99.3% | 0.0003 | 23.2 |
-| int4 | 17.1 MB | 19.9 MB | 2.8390 | 17.10 | 48.5% | 92.5% | 0.0198 | 21.8 |
+| f32 | 109.4 MB | 109.3 MB | 2.8264 | 16.88 | 48.8% | - | - | 16.5 |
+| int8 | 30.7 MB | 33.4 MB | 2.8261 | 16.88 | 48.8% | 99.3% | 0.0003 | 14.4 |
+| int4 | 17.1 MB | 19.9 MB | 2.8390 | 17.10 | 48.5% | 92.5% | 0.0198 | 14.1 |
 
 The reference script dequantizes the same files in PyTorch: the quantized kernels match it as
 closely as f32 does (max logit error 2.6e-5 on WebGPU, 2.0e-5 on CPU, every greedy reply
 identical), and the held-out scores above agree with PyTorch's to 5 decimals. Speed barely
-moves because generation at these lengths is bound by the per-op dispatches, not by weight
-reads. On the device the scales are f32, so it holds a bit more than the file.
+moves because generation is bound by the per-op dispatches, not by weight reads. On the device the scales are f32, so it holds a bit more than the file.
 
 Setup on top of the f32 steps (eval.json needs yumon-pet's training cache):
 
@@ -153,6 +178,7 @@ frees each batch when the loop advances. Using a disposed tensor throws with its
 - shape: `reshape/view` (free), `flatten`, `squeeze`, `unsqueeze`, `permute`, `transpose`, `.T`,
   `expand`, `clone`, `detach`, `oneHot(classes)`, `indexSelect(dim, index)` (gather; out-of-range
   indices give zeros)
+- joining: `hf.cat(tensors, dim)`
 - linear algebra: `matmul` (PyTorch semantics, batched), `hf.linear(x, w, b)`
 - autograd: `backward(grad?, { retainGraph })`, `.grad`, `requiresGrad_()`, `hf.noGrad(fn)`
 - reading: `await data()`, `await item()`, `await array()`, `dataSync()` (CPU only)
@@ -163,7 +189,8 @@ frees each batch when the loop advances. Using a disposed tensor throws with its
 (strict names and shapes; quantized entries swap Linear/Embedding for QLinear/QEmbedding),
 `train`/`eval`), `Parameter`, `Buffer(t, { persistent })`, `Linear`, `Embedding`,
 `RMSNorm(size, { eps })`, `ReLU`, `SiLU`, `Sigmoid`, `Tanh`, `Identity`, `Flatten`, `Sequential`,
-`QLinear`, `QEmbedding`.
+`QLinear`, `QEmbedding`, `KVCache` (`append(layer, k, v)` -> full k / v, `length`, `get`/`set`
+for other per-layer state, `dispose()`; inference only).
 `nn.F`: `relu sigmoid tanh silu softmax logSoftmax mseLoss crossEntropy` (labels or soft targets),
 `binaryCrossEntropy`, `accuracy`, `linear` and `embedding` (f32 or quantized weights),
 `scaledDotProductAttention(q, k, v, { isCausal, attnMask, scale })`.
@@ -227,16 +254,18 @@ Layout: `src/tensor.ts` (tensor + autograd), `src/engine.ts` (scopes, grad mode)
 `public/models/yumon-pytorch-cp1` is missing.
 
 Backends implement a small kernel contract (`src/backend/types.ts`): unary, broadcast binary,
-strided copy, reduce, batched matmul, one-hot, gather, fill, and the quantized gather and matmul. Broadcasting, transposes and dim
+strided copy, reduce, batched matmul, one-hot, gather, concat, fill, and the quantized gather and matmul. Broadcasting, transposes and dim
 collapsing happen in the tensor layer, so kernels stay shape-agnostic.
 
 ## Known limits
 
 - f32 activations only; weights can be int8 / int4 (weight-only, round-to-nearest, no
   calibration, not trainable). No Conv, Dropout or BatchNorm yet. Attention is plain ops.
-- No KV cache: `examples/yumon` recomputes the whole prefix for every generated token.
 - Modules initialize their weights before `loadStateDict` replaces them, which is wasted work
   when loading a checkpoint (Yumon: 1.7 s to build and load on the CPU backend).
-- One kernel launch per op, no fusion. An Adam step is 13 dispatches per parameter.
+- One kernel launch per op, no fusion. An Adam step is 13 dispatches per parameter; a cached
+  Yumon decode step is ~524, which is what bounds its speed on WebGPU.
+- The KV cache grows by concatenation (a copy of the cache per layer per step) rather than
+  writing into a preallocated buffer; cheap at a 256-token context.
 - Matmul is a plain 16x16 shared-memory tile.
 - WebGPU runs in the browser only. Node gets the CPU backend.

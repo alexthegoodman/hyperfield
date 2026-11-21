@@ -73,6 +73,38 @@ describe.skipIf(!have)("yumon decoder (CPU) vs PyTorch", () => {
     }
   }, 120_000);
 
+  it("KV cache: chunked and stepwise logits match the full forward", () => {
+    const tokens = ref.logits[ref.logits.length - 1].tokens;
+    const L = tokens.length;
+    const V = yumon.config.vocab_size;
+    const full = hf.scope(() => hf.noGrad(() => yumon.model.logits(hf.tensor(Float32Array.from(tokens), [1, L])).dataSync()));
+    // Prefill 5, then 1, then a 3-token chunk (offset mask), then one at a time.
+    const cuts = [5, 6, 9, ...Array.from({ length: L - 9 }, (_, i) => 10 + i)].filter((c) => c <= L);
+    using cache = new hf.nn.KVCache();
+    const got = new Float32Array(L * V);
+    let from = 0;
+    for (const to of cuts) {
+      const part = hf.scope(() => hf.noGrad(() => yumon.model.logits(hf.tensor(Float32Array.from(tokens.slice(from, to)), [1, to - from]), { cache }).dataSync()));
+      got.set(part, from * V);
+      from = to;
+      expect(cache.length).toBe(to);
+    }
+    let err = 0;
+    for (let i = 0; i < full.length; i++) err = Math.max(err, Math.abs(full[i] - got[i]));
+    console.log(`[yumon] KV cache over ${L} tokens (${cuts.length} calls): max |logit diff| vs full ${err.toExponential(2)}`);
+    expect(err).toBeLessThan(1e-4);
+    expect(() => hf.noGrad(() => yumon.model.logits(hf.tensor(new Float32Array(yumon.config.max_seq_len), [1, yumon.config.max_seq_len]), { cache }))).toThrow(/exceed the context/);
+  });
+
+  it("cached and uncached greedy decoding agree", async () => {
+    const g = ref.greedy[0];
+    const ms = (t: number[]) => ((t.slice(1).reduce((a, b) => a + b, 0) / Math.max(1, t.length - 1)) * 1000).toFixed(0);
+    const cached = await generate(yumon, g.promptIds, { maxTokens: 20, temperature: 0 });
+    const full = await generate(yumon, g.promptIds, { maxTokens: 20, temperature: 0, kvCache: false });
+    console.log(`[yumon] 20 greedy tokens: ${ms(cached.stepTimes)} ms/token cached, ${ms(full.stepTimes)} uncached`);
+    expect(cached.ids).toEqual(full.ids);
+  }, 300_000);
+
   it("greedy decoding reproduces PyTorch's text", async () => {
     const g = ref.greedy[0];
     const out = await generate(yumon, g.promptIds, { maxTokens: GREEDY_TOKENS, temperature: 0 });

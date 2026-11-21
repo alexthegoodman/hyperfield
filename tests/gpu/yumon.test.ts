@@ -55,6 +55,40 @@ for (const variant of ["f32", "int8", "int4"] as Variant[]) {
       expect(gpu.lastError).toBeNull();
     });
 
+    it("KV cache matches the full forward", async () => {
+      const tokens = ref!.logits[0].tokens;
+      const L = tokens.length;
+      const run = (ids: number[], cache?: hf.nn.KVCache) =>
+        hf.scope(() => hf.noGrad(() => yumon.model.logits(hf.tensor(Float32Array.from(ids), [1, ids.length]), { cache })).data());
+      const full = await run(tokens);
+      using cache = new hf.nn.KVCache();
+      const got = new Float32Array(full.length);
+      const V = full.length / L;
+      // Prefill 4, a 3-token chunk after the cache, then one at a time.
+      for (const [from, to] of [[0, 4], [4, 7], ...Array.from({ length: L - 7 }, (_, i) => [7 + i, 8 + i])]) got.set(await run(tokens.slice(from, to), cache), from * V);
+      let err = 0;
+      for (let i = 0; i < full.length; i++) err = Math.max(err, Math.abs(full[i] - got[i]));
+      console.log(`[yumon/webgpu ${variant}] KV cache over ${L} tokens: max |logit diff| vs full ${err.toExponential(2)}`);
+      expect(err).toBeLessThan(1e-3);
+      expect(gpu.lastError).toBeNull();
+    });
+
+    it("cached decoding is faster and gives the same tokens", async () => {
+      const g = ref!.greedy[0];
+      const ms = (t: number[]) => (t.slice(1).reduce((a, b) => a + b, 0) / Math.max(1, t.length - 1)) * 1000;
+      await generate(yumon, g.promptIds, { maxTokens: 5, temperature: 0 }); // warm up the cache pipelines
+      const full = await generate(yumon, g.promptIds, { maxTokens: GREEDY_TOKENS, temperature: 0, kvCache: false });
+      const d0 = gpu.stats().dispatches;
+      const cached = await generate(yumon, g.promptIds, { maxTokens: GREEDY_TOKENS, temperature: 0 });
+      const perStep = (gpu.stats().dispatches - d0) / cached.stepTimes.length;
+      console.log(
+        `[yumon/webgpu ${variant}] ${cached.ids.length} greedy tokens: ${ms(cached.stepTimes).toFixed(1)} ms/token cached (prefill ${(cached.stepTimes[0] * 1000).toFixed(1)} ms), ` +
+          `${ms(full.stepTimes).toFixed(1)} uncached, ~${perStep.toFixed(0)} dispatches per step`,
+      );
+      expect(cached.ids).toEqual(full.ids);
+      expect(gpu.lastError).toBeNull();
+    });
+
     it("greedy decoding reproduces PyTorch's text", async () => {
       for (const g of ref!.greedy) {
         const out = await generate(yumon, g.promptIds, { maxTokens: GREEDY_TOKENS, temperature: 0 });

@@ -2,7 +2,7 @@ import { WebGpuBackend, type WebGpuInitOptions } from "./backend/webgpu.ts";
 import { getBackend, registerBackend, useBackend } from "./engine.ts";
 import type { Backend } from "./backend/types.ts";
 
-export { Tensor, tensor, full, zeros, ones, zerosLike, arange, linear } from "./tensor.ts";
+export { Tensor, tensor, full, zeros, ones, zerosLike, arange, linear, cat } from "./tensor.ts";
 export type { NestedArray, TensorOptions } from "./tensor.ts";
 export { scope, keep, noGrad, isGradEnabled, getBackend, useBackend } from "./engine.ts";
 export { Rng, manualSeed, randn, rand, uniform } from "./random.ts";

@@ -174,6 +174,23 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   out[i] = a[(o * dim + u32(r)) * inner + j];
 }`;
 
+// info: [total, aInner, bInner]
+export const CONCAT = /* wgsl */ `
+@group(0) @binding(0) var<storage, read> info: array<u32>;
+@group(0) @binding(1) var<storage, read> a: array<f32>;
+@group(0) @binding(3) var<storage, read> b: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out: array<f32>;
+${LINEAR_ID}
+@compute @workgroup_size(${WG})
+fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
+  let i = linearId(gid, nwg);
+  if (i >= info[0]) { return; }
+  let aI = info[1]; let bI = info[2];
+  let o = i / (aI + bI);
+  let j = i % (aI + bI);
+  if (j < aI) { out[i] = a[o * aI + j]; } else { out[i] = b[o * bI + j - aI]; }
+}`;
+
 // info: [nOut, nRed, kRank, rRank, kShape, kStrides, rShape, rStrides]
 const REDUCE_OFFSETS = /* wgsl */ `
 fn keptOffset(o: u32) -> u32 {

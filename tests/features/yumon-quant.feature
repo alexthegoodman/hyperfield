@@ -4,7 +4,8 @@ Feature: Quantized Yumon weights (int8, int4) next to f32
 
   Scenario: f32, int8 and int4 side by side on WebGPU
     Given the Yumon comparison page is open with "backend=webgpu"
-    When the comparison has finished
+    When I start the comparison
+    And the comparison has finished
     Then every variant's greedy replies match its PyTorch reference
     And the held-out scores match PyTorch's
     And I record the comparison as "yumon-quant-webgpu"
@@ -12,5 +13,6 @@ Feature: Quantized Yumon weights (int8, int4) next to f32
 
   Scenario: The chat page runs the int4 weights
     Given the Yumon page is open with "backend=webgpu&quant=int4&temperature=0&max=40&prompt=What is the universe?&prompt=Tell me about friendship."
-    When Yumon has answered 2 prompts
+    When I click Load model
+    And Yumon has answered 2 prompts
     Then every reply matches the PyTorch "int4" greedy reference

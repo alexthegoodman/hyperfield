@@ -76,10 +76,10 @@ class Rope extends nn.Module {
     this.rot = buf(rot, [dim, dim]);
   }
 
-  /** x [batch, heads, seq, dim]. */
-  forward(x: Tensor): Tensor {
+  /** x [batch, heads, seq, dim] at positions offset, offset + 1, ... */
+  forward(x: Tensor, offset = 0): Tensor {
     const s = x.shape[2];
-    const pos = hf.arange(s);
+    const pos = hf.arange(offset, offset + s);
     const cos = this.cos.indexSelect(0, pos);
     const sin = this.sin.indexSelect(0, pos);
     return x.mul(cos).add(x.matmul(this.rot).mul(sin));
@@ -101,7 +101,24 @@ class SwiGLU extends nn.Module {
   }
 }
 
-class Block extends nn.Module<[Tensor, Rope], Tensor> {
+/** What a forward pass shares with every layer. */
+interface Step {
+  rope: Rope;
+  /** Positions before this call's tokens (the cache length). */
+  offset: number;
+  cache?: hf.nn.KVCache;
+}
+
+/** Causal mask for `s` new queries at `offset` over offset + s keys (bottom-right aligned). */
+function causalMask(s: number, offset: number): Tensor {
+  const total = offset + s;
+  const m = new Float32Array(s * total);
+  for (let i = 0; i < s; i++) m.fill(-1e30, i * total + offset + i + 1, (i + 1) * total);
+  return hf.tensor(m, [s, total]);
+}
+
+class Block extends nn.Module<[Tensor, Step], Tensor> {
+  readonly layer: number;
   readonly heads: number;
   readonly attn_norm: hf.nn.RMSNorm;
   readonly q: Lin;
@@ -116,6 +133,7 @@ class Block extends nn.Module<[Tensor, Rope], Tensor> {
   constructor(cfg: YumonConfig, layer: number) {
     super();
     const w = cfg.embed_dim;
+    this.layer = layer;
     this.heads = cfg.attn_heads;
     const hd = w / this.heads;
     this.attn_norm = new nn.RMSNorm(w, { eps: EPS });
@@ -136,14 +154,17 @@ class Block extends nn.Module<[Tensor, Rope], Tensor> {
     this.mlp = new SwiGLU(mlpIn, cfg.ff_dim, w);
   }
 
-  forward([x, rope]: [Tensor, Rope]): Tensor {
+  forward([x, { rope, offset, cache }]: [Tensor, Step]): Tensor {
     const [b, s, w] = x.shape;
     const n = this.attn_norm.call(x);
     const split = (t: Tensor) => t.reshape([b, s, this.heads, -1]).transpose(1, 2);
-    const q = rope.call(split(this.q.call(n)));
-    const k = rope.call(split(this.k.call(n)));
-    const v = split(this.v.call(n));
-    let attn = nn.F.scaledDotProductAttention(q, k, v, { isCausal: true });
+    const q = rope.forward(split(this.q.call(n)), offset);
+    let k = rope.forward(split(this.k.call(n)), offset);
+    let v = split(this.v.call(n));
+    if (cache) [k, v] = cache.append(this.layer, k, v);
+    // One new token sees every cached key; a prompt after cached tokens needs the offset mask.
+    const opts = offset === 0 ? { isCausal: s > 1 } : s > 1 ? { attnMask: causalMask(s, offset) } : {};
+    let attn = nn.F.scaledDotProductAttention(q, k, v, opts);
     // headwise gates are [b, heads, s, 1] and broadcast over the head dim.
     if (this.gate) attn = attn.mul(split(this.gate.call(n)).sigmoid());
     x = x.add(this.o.call(attn.transpose(1, 2).reshape([b, s, w])));
@@ -191,16 +212,27 @@ class Ngram extends nn.Module {
     return dist.neg().argmax(-1).transpose(0, 1).reshape([b, s, this.h]);
   }
 
-  forward(x: Tensor): Tensor {
+  /**
+   * With a cache, `key` holds the last position's cluster ids from the previous call, so the
+   * first new token pairs with them instead of the "no previous" row.
+   */
+  forward(x: Tensor, cache?: hf.nn.KVCache, key = "ngram"): Tensor {
     const [b, s, w] = x.shape;
     const ids = this.clusterIds(x);
     // prev id: the id one position back, `k` (the "no previous" row) at position 0.
-    const back = hf.tensor(Float32Array.from({ length: s }, (_, i) => i - 1)); // -1 selects zeros
-    const first = hf.tensor(Float32Array.from({ length: s }, (_, i) => (i === 0 ? this.k : 0)), [1, s, 1]);
-    const prev = ids.indexSelect(1, back).add(first);
+    const last = cache?.get(key); // [b, 1, h]
+    let prev: Tensor;
+    if (last) prev = s === 1 ? last : hf.cat([last, ids.indexSelect(1, hf.arange(s - 1))], 1);
+    else {
+      const back = hf.tensor(Float32Array.from({ length: s }, (_, i) => i - 1)); // -1 selects zeros
+      const first = hf.tensor(Float32Array.from({ length: s }, (_, i) => (i === 0 ? this.k : 0)), [1, s, 1]);
+      prev = ids.indexSelect(1, back).add(first);
+    }
     const off = hf.arange(this.h).mul((this.k + 1) * this.k);
     const flat = prev.mul(this.k).add(ids).add(off); // exact: ids < 2^24
     const emb = this.norm.call(this.bigrams.call(flat)).reshape([b, s, w]);
+    // Replaced only now: `last` (= prev) is used above and is disposed by the swap.
+    if (cache) cache.set(key, s === 1 ? ids : ids.indexSelect(1, hf.tensor([s - 1])));
     return x.add(this.out.call(emb));
   }
 }
@@ -210,6 +242,11 @@ export interface ForwardOptions {
   lastOnly?: boolean;
   /** Called with each stage's hidden state [b, s, w] (embed_in, ngram.N, blocks.N, norm). */
   onStage?: (name: string, h: Tensor) => void;
+  /**
+   * Keys / values (and N-Grammer ids) of earlier calls. `tokens` are the ones after the
+   * cached positions; the cache grows by their count.
+   */
+  cache?: hf.nn.KVCache;
 }
 
 export class YumonDec extends nn.Module<Tensor, Tensor> {
@@ -243,20 +280,23 @@ export class YumonDec extends nn.Module<Tensor, Tensor> {
   }
 
   /** Token ids [b, s] (integer-valued floats) -> logits [b, s, vocab] (or [b, 1, vocab]). */
-  forward(tokens: Tensor, { lastOnly = false, onStage }: ForwardOptions = {}): Tensor {
+  forward(tokens: Tensor, { lastOnly = false, onStage, cache }: ForwardOptions = {}): Tensor {
+    const offset = cache?.length ?? 0;
+    if (offset + tokens.shape[1] > this.cfg.max_seq_len) throw new Error(`${offset + tokens.shape[1]} positions exceed the context of ${this.cfg.max_seq_len}`);
+    const step: Step = { rope: this.rope, offset, cache };
     let x = this.embedding.call(tokens);
     if (this.embed_in) x = this.embed_in.call(x);
     onStage?.("embed_in", x);
     this.blocks.forEach((block, l) => {
       const ng = this.ngram[l];
       if (ng) {
-        x = ng.call(x);
+        x = ng.forward(x, cache, `ngram.${l}`);
         onStage?.(`ngram.${l}`, x);
       }
-      x = block.call([x, this.rope]);
+      x = block.call([x, step]);
       onStage?.(`blocks.${l}`, x);
     });
-    if (lastOnly) x = x.indexSelect(1, hf.tensor([x.shape[1] - 1]));
+    if (lastOnly && x.shape[1] > 1) x = x.indexSelect(1, hf.tensor([x.shape[1] - 1]));
     x = this.norm.call(x);
     onStage?.("norm", x);
     if (this.token_head) return this.token_head.call(x);
@@ -328,6 +368,8 @@ export interface GenerateOptions {
   temperature?: number;
   topK?: number;
   rng?: hf.Rng;
+  /** Reuse keys / values between steps (default). false recomputes the whole prefix each step. */
+  kvCache?: boolean;
   /** Called after each new token with the ids so far and the text. */
   onToken?: (ids: number[], text: string) => void;
 }
@@ -341,18 +383,21 @@ export interface Generation {
 
 /**
  * Top-k sampling like dec_model.generate (temperature 0.9, k 10), stopping at EOS/PAD or the
- * context length. Recomputes the whole prefix every step (no KV cache yet).
+ * context length. With the KV cache (default) the first step runs the prompt and every later
+ * step only the newest token; stepTimes[0] is that prefill.
  */
 export async function generate({ model, tokenizer }: Yumon, prompt: number[], opts: GenerateOptions = {}): Promise<Generation> {
-  const { maxTokens = 200, temperature = 0.9, topK = 10, rng = new hf.Rng(Date.now() >>> 0), onToken } = opts;
+  const { maxTokens = 200, temperature = 0.9, topK = 10, rng = new hf.Rng(Date.now() >>> 0), kvCache = true, onToken } = opts;
   const ids = [...prompt];
   const out: number[] = [];
   const stepTimes: number[] = [];
   const decode = () => tokenizer.decode(out.filter((t) => t > EOS), { skipSpecialTokens: false });
+  using cache = new hf.nn.KVCache();
   for (let step = 0; step < maxTokens && ids.length < model.cfg.max_seq_len; step++) {
     const t0 = performance.now();
+    const feed = kvCache ? ids.slice(cache.length) : ids;
     const logits = await hf.scope(async () =>
-      hf.noGrad(() => model.logits(hf.tensor(Float32Array.from(ids), [1, ids.length]), { lastOnly: true })).data(),
+      hf.noGrad(() => model.logits(hf.tensor(Float32Array.from(feed), [1, feed.length]), { lastOnly: true, cache: kvCache ? cache : undefined })).data(),
     );
     const next = temperature <= 0 ? argmax(logits) : sampleTopK(logits, temperature, topK, rng);
     stepTimes.push((performance.now() - t0) / 1000);

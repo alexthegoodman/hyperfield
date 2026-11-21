@@ -145,6 +145,11 @@ describe("shape op parity", () => {
     await parity((x) => hf.nn.F.embedding(hf.tensor([[1, 4], [4, 9]]), x), [[10, 16]]);
   });
 
+  it("cat (concat)", async () => {
+    await parity((a, b) => hf.cat([a, b], 1), [[3, 5, 7], [3, 300, 7]]);
+    await parity((a, b, c) => hf.cat([a, b, c], -1), [[4, 2], [4, 1], [4, 33]]);
+  });
+
   it("causal attention", async () => {
     await parity((q, k, v) => hf.nn.F.scaledDotProductAttention(q, k, v, { isCausal: true }), [[2, 3, 17, 8], [2, 3, 17, 8], [2, 3, 17, 8]]);
   });

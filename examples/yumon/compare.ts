@@ -2,6 +2,7 @@ import * as hf from "../../src/index.ts";
 import { type Variant, VARIANTS, type Yumon, generate, loadYumon, promptIds, weightBytes, weightsFile } from "./model.ts";
 
 // ?backend=webgpu&prompt=...&prompt=...&max=60&seed=7&temperature=0.9&eval=0
+// Nothing is fetched until the run button is clicked.
 const params = new URLSearchParams(location.search);
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 const modelUrl = params.get("model") ?? "/models/yumon-pytorch-cp1/";
@@ -220,8 +221,24 @@ async function main(): Promise<void> {
   setStatus("done", "done");
 }
 
-main().catch((e) => {
-  window.compare.error = String(e);
-  setStatus("error", String(e));
-  throw e;
+const runBtn = $<HTMLButtonElement>("run");
+setStatus("idle", "not loaded");
+// Total size from HEAD requests (no bodies), so the button says what a click downloads.
+void Promise.all(
+  VARIANTS.map((v) =>
+    fetch(modelUrl + weightsFile(v), { method: "HEAD" })
+      .then((r) => (r.ok && !r.headers.get("content-type")?.includes("html") ? Number(r.headers.get("content-length")) : NaN))
+      .catch(() => NaN),
+  ),
+).then((sizes) => {
+  const total = sizes.reduce((a, b) => a + b, 0);
+  if (total > 0) runBtn.textContent += ` (${mb(total)})`;
+});
+runBtn.addEventListener("click", () => {
+  runBtn.disabled = true;
+  main().catch((e) => {
+    window.compare.error = String(e);
+    setStatus("error", String(e));
+    throw e;
+  });
 });

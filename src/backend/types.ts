@@ -83,6 +83,8 @@ export interface Backend {
    * `index[n]` (integer-valued f32). Out-of-range indices give zeros.
    */
   gather(a: Storage, index: Storage, outer: number, dim: number, inner: number, n: number): Storage;
+  /** out[o] = [a[o], b[o]] for contiguous a[outer, aInner], b[outer, bInner]. */
+  concat(a: Storage, b: Storage, outer: number, aInner: number, bInner: number): Storage;
   /**
    * Dequantized rows of a quantized [rows, cols] matrix: out[i, j] = W[index[i], j] for
    * `index[n]`. Out-of-range indices give zeros.

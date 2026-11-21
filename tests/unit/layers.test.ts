@@ -30,6 +30,51 @@ describe("indexSelect and embeddings", () => {
   });
 });
 
+describe("cat and KVCache", () => {
+  it("cat joins along any dim", () => {
+    const a = hf.arange(6).reshape([2, 3]);
+    const b = hf.arange(6, 10).reshape([2, 2]);
+    const c = hf.cat([a, b], -1);
+    expect(c.shape).toEqual([2, 5]);
+    expect(vals(c)).toEqual([0, 1, 2, 6, 7, 3, 4, 5, 8, 9]);
+    expect(vals(hf.cat([a, a.mul(10), hf.zeros([0, 3])], 0))).toEqual([0, 1, 2, 3, 4, 5, 0, 10, 20, 30, 40, 50]);
+    expect(hf.cat([a])).toBe(a);
+    expect(() => hf.cat([a, b], 0)).toThrow(/does not match/);
+  });
+
+  it("gradcheck cat", () => {
+    gradcheck((a, b, c) => hf.cat([a, b, c], 1), [[2, 1, 3], [2, 4, 3], [2, 2, 3]]);
+    gradcheck((a, b) => hf.cat([a, b], -1), [[3, 2], [3, 3]]);
+  });
+
+  it("attention over cached keys matches the full causal pass", () => {
+    const rng = new hf.Rng(3);
+    const r = (s: number) => hf.tensor(Float32Array.from({ length: 2 * s * 4 }, () => rng.normal()), [1, 2, s, 4]);
+    const [q, k, v] = [r(7), r(7), r(7)];
+    const full = vals(nn.F.scaledDotProductAttention(q, k, v, { isCausal: true }));
+    using cache = new nn.KVCache();
+    // Prefill 3 positions, then one at a time.
+    const pos = (t: hf.Tensor, from: number, to: number) => t.indexSelect(2, hf.arange(from, to));
+    const out: number[] = [];
+    let [ck, cv] = cache.append(0, pos(k, 0, 3), pos(v, 0, 3));
+    out.push(...vals(nn.F.scaledDotProductAttention(pos(q, 0, 3), ck, cv, { isCausal: true })));
+    expect(cache.length).toBe(3);
+    const step: number[][] = [[], []];
+    for (let p = 3; p < 7; p++) {
+      [ck, cv] = cache.append(0, pos(k, p, p + 1), pos(v, p, p + 1));
+      const o = vals(nn.F.scaledDotProductAttention(pos(q, p, p + 1), ck, cv));
+      step[0].push(...o.slice(0, 4));
+      step[1].push(...o.slice(4));
+    }
+    expect(cache.length).toBe(7);
+    // out is [heads=2, 3, 4]; interleave the per-step heads back into [2, 7, 4].
+    const got = [...out.slice(0, 12), ...step[0], ...out.slice(12), ...step[1]];
+    close(got, full);
+    cache.dispose();
+    expect(cache.length).toBe(0);
+  });
+});
+
 describe("norms and activations", () => {
   it("RMSNorm matches the formula", () => {
     const norm = new nn.RMSNorm(3, { eps: 1e-6 });

@@ -220,6 +220,18 @@ export class CpuBackend implements Backend {
     return s;
   }
 
+  concat(a: Storage, b: Storage, outer: number, aInner: number, bInner: number): Storage {
+    const w = aInner + bInner;
+    const [s, out] = this.alloc(outer * w);
+    const x = sto(a);
+    const y = sto(b);
+    for (let o = 0; o < outer; o++) {
+      out.set(x.subarray(o * aInner, (o + 1) * aInner), o * w);
+      out.set(y.subarray(o * bInner, (o + 1) * bInner), o * w + aInner);
+    }
+    return s;
+  }
+
   qgather(q: Storage, scales: Storage, index: Storage, rows: number, cols: number, n: number, fmt: QuantFormat): Storage {
     const [s, out] = this.alloc(n * cols);
     const w = words(q);

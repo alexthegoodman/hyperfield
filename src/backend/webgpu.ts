@@ -1,6 +1,7 @@
 import { numel } from "../shape.ts";
 import type { Backend, BackendStats, BinaryOp, MatmulDims, QuantFormat, ReduceOp, Storage, UnaryOp } from "./types.ts";
 import {
+  CONCAT,
   FILL,
   GATHER,
   MATMUL,
@@ -262,6 +263,11 @@ export class WebGpuBackend implements Backend {
   gather(a: Storage, index: Storage, outer: number, dim: number, inner: number, n: number): Storage {
     const total = outer * n * inner;
     return this.elementwise("gather", () => GATHER, total, [total, dim, inner, n], { a, b: index });
+  }
+
+  concat(a: Storage, b: Storage, outer: number, aInner: number, bInner: number): Storage {
+    const total = outer * (aInner + bInner);
+    return this.elementwise("concat", () => CONCAT, total, [total, aInner, bInner], { a, b });
   }
 
   qgather(q: Storage, scales: Storage, index: Storage, rows: number, cols: number, n: number, fmt: QuantFormat): Storage {

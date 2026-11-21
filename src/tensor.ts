@@ -507,6 +507,45 @@ export function linear(x: Tensor, weight: Tensor, bias?: Tensor | null): Tensor 
   return x.rank === 2 ? y : y.reshape([...lead, weight.shape[0]]);
 }
 
+/**
+ * Join tensors along `dim` (like `torch.cat`). Every other dim must match. Differentiable;
+ * each input's gradient is its slice of the output's, picked with indexSelect.
+ */
+export function cat(tensors: Tensor[], dim = 0): Tensor {
+  if (!tensors.length) throw new Error("cat needs at least one tensor");
+  const first = tensors[0];
+  const d = normAxis(dim, first.rank);
+  for (const t of tensors) {
+    if (t.rank !== first.rank || t.shape.some((v, i) => i !== d && v !== first.shape[i])) {
+      throw new Error(`cat: ${fmtShape(t.shape)} does not match ${fmtShape(first.shape)} outside dim ${d}`);
+    }
+  }
+  const parts = tensors.filter((t) => t.shape[d] > 0);
+  if (parts.length === 1) return parts[0];
+  if (parts.length === 0) return first;
+  const outer = numel(first.shape.slice(0, d));
+  const inner = numel(first.shape.slice(d + 1));
+  const b = first.backend;
+  let s = parts[0].storage;
+  let rows = parts[0].shape[d];
+  for (const t of parts.slice(1)) {
+    const next = b.concat(s, t.storage, outer, rows * inner, t.shape[d] * inner);
+    if (s !== parts[0].storage) b.release(s);
+    s = next;
+    rows += t.shape[d];
+  }
+  const out = Tensor.fromStorage(b, s, first.shape.map((v, i) => (i === d ? rows : v)));
+  return record(out, "cat", parts, (g) => {
+    let start = 0;
+    return parts.map((t) => {
+      const n = t.shape[d];
+      const idx = arange(start, start + n, 1, { backend: b });
+      start += n;
+      return g.indexSelect(d, idx);
+    });
+  });
+}
+
 function isT(x: Tensor | number): x is Tensor {
   return typeof x !== "number";
 }
