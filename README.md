@@ -50,7 +50,41 @@ i5-12500, Intel UHD Graphics 770 (integrated).
 
 Both backends classify the same 9441 test digits correctly after one epoch, and their final
 losses match to six significant figures. Bundle size: `dist/index.js` + its shared chunk is
-about 50 kB minified (16 kB gzip), and `dist/viz.js` is 20 kB (7 kB gzip).
+about 70 kB minified (22 kB gzip), and `dist/viz.js` is 20 kB (7 kB gzip).
+
+## PyTorch checkpoints: the Yumon decoder
+
+`examples/yumon/` runs the Yumon decoder (yumon-pet `python-train/dec_model.py`, 27.2M params:
+8 layers, 256 wide, tied 512-wide factorized embeddings, frozen JL map before each SwiGLU
+MLP, an N-Grammer layer, elementwise attention gates, interleaved RoPE) straight from the
+`model.pt` that `train_dec.py` saves, with its Hugging Face `tokenizer.json`.
+
+```ts
+const weights = await hf.io.fetchTorch("/models/yumon-pytorch-cp1/model.pt"); // no Python
+const tokenizer = await hf.text.Tokenizer.fromUrl("/models/yumon-pytorch-cp1/tokenizer.json");
+const model = new YumonDec(config).eval();
+model.loadStateDict(weights); // strict: names and shapes match the PyTorch state dict
+```
+
+Checked against PyTorch 2.14.1 (CPU, fp32) by `scripts/yumon_reference.py`:
+
+| backend | max abs logit error | argmax agrees | greedy replies | ms/token (no KV cache) |
+| --- | --- | --- | --- | --- |
+| webgpu | 2.5e-5 | 48/48 positions | 3/3 identical (up to 40 tokens) | 21-28 |
+| cpu | 1.3e-5 | 48/48 positions | identical | 240-390 |
+
+Same machine as above (i5-12500, UHD 770, Chrome 157). The reference logits are rounded to 5
+decimals, so errors near 1e-5 are at its resolution. Loading takes about 2 s (fetch, parse,
+upload). Tokenizer output matches `tokenizers` 0.23.3 on the test strings (unicode, emoji,
+added tokens).
+
+```sh
+npm run link:yumon        # copies model.pt, config.json, tokenizer.json into public/models/
+# reference.json for the tests, from the PyTorch model (yumon-pet's venv has torch + tokenizers)
+../yumon-pet/python-train/.venv/Scripts/python -I scripts/yumon_reference.py \
+  --python-train ../yumon-pet/python-train --checkpoint public/models/yumon-pytorch-cp1
+npm run dev               # chat at http://localhost:5173/examples/yumon/
+```
 
 ## Memory without `free()`
 
@@ -73,21 +107,34 @@ frees each batch when the loop advances. Using a disposed tensor throws with its
 `zerosLike`, `arange`, `randn`, `rand`, `uniform`, `new hf.Rng(seed)`.
 
 **Tensor** (all differentiable unless noted)
-- elementwise: `add sub mul div` (tensor or number, broadcasting), `neg exp log sqrt relu sigmoid
-  tanh abs square reciprocal pow(n) maximum minimum`; `eq gt ge lt sign` (not differentiable)
+- elementwise: `add sub mul div` (tensor or number, broadcasting), `neg exp log sqrt rsqrt relu
+  sigmoid tanh abs square reciprocal pow(n) maximum minimum`; `eq gt ge lt sign` (not differentiable)
 - reductions: `sum(dim?, keepdim?)`, `mean`, `max`, `argmax(dim)` (not differentiable)
 - shape: `reshape/view` (free), `flatten`, `squeeze`, `unsqueeze`, `permute`, `transpose`, `.T`,
-  `expand`, `clone`, `detach`, `oneHot(classes)`
+  `expand`, `clone`, `detach`, `oneHot(classes)`, `indexSelect(dim, index)` (gather; out-of-range
+  indices give zeros)
 - linear algebra: `matmul` (PyTorch semantics, batched), `hf.linear(x, w, b)`
 - autograd: `backward(grad?, { retainGraph })`, `.grad`, `requiresGrad_()`, `hf.noGrad(fn)`
 - reading: `await data()`, `await item()`, `await array()`, `dataSync()` (CPU only)
 - lifetime: `dispose()`, `[Symbol.dispose]`, `.disposed`, `assign_(src)`
 
-**nn** `Module` (params found from fields, `call`, `onForward` hooks, `parameters`,
-`namedParameters`, `stateDict`/`loadStateDict`, `train`/`eval`), `Parameter`, `Linear`, `ReLU`,
-`Sigmoid`, `Tanh`, `Identity`, `Flatten`, `Sequential`.
-`nn.F`: `relu sigmoid tanh softmax logSoftmax mseLoss crossEntropy` (labels or soft targets),
-`binaryCrossEntropy`, `accuracy`, `linear`.
+**nn** `Module` (params and buffers found from fields and arrays, `call`, `onForward` hooks,
+`parameters`, `namedParameters`, `namedBuffers`, `stateDict`/`loadStateDict` (strict names and
+shapes), `train`/`eval`), `Parameter`, `Buffer(t, { persistent })`, `Linear`, `Embedding`,
+`RMSNorm(size, { eps })`, `ReLU`, `SiLU`, `Sigmoid`, `Tanh`, `Identity`, `Flatten`, `Sequential`.
+`nn.F`: `relu sigmoid tanh silu softmax logSoftmax mseLoss crossEntropy` (labels or soft targets),
+`binaryCrossEntropy`, `accuracy`, `linear`, `embedding`,
+`scaledDotProductAttention(q, k, v, { isCausal, attnMask, scale })`.
+
+**io** `loadTorch(bytes, { prefix })` -> state dict from a `torch.save` zip (nested dicts
+flattened to dotted keys; f32/f16/bf16/f64/int dtypes converted to f32), `fetchTorch(url)`,
+`readTorch(bytes)` (the raw object tree), `readZip`. A small pickle reader, nothing is executed;
+unknown classes come back as `PickleObject`s.
+
+**text** `Tokenizer.fromJSON(json)` / `fromUrl(url)`: Hugging Face `tokenizer.json`, BPE models
+with ByteLevel/Whitespace pre-tokenizers, NFC/NFD/NFKC/NFKD/Lowercase/Strip normalizers, added
+tokens, TemplateProcessing. `encode(text, { addSpecialTokens })`, `decode(ids, { skipSpecialTokens })`
+(both default true, as in Python), `tokenOf(id)`, `tokenToId`, `vocabSize`.
 
 **optim** `SGD({ lr, momentum, weightDecay })`, `Adam({ lr, betas, eps, weightDecay, decoupled })`,
 `zeroGrad()`, `step()`, `dispose()`.
@@ -124,15 +171,20 @@ npm run test:bdd      # playground BDD: trains XOR + MNIST, screenshots to tests
 
 Layout: `src/tensor.ts` (tensor + autograd), `src/engine.ts` (scopes, grad mode),
 `src/backend/` (CPU reference, WebGPU + WGSL kernels), `src/nn`, `src/optim.ts`, `src/data`,
-`src/viz`, `examples/` (playground), `tests/unit`, `tests/gpu`, `tests/features`.
+`src/io` (torch checkpoints), `src/text` (tokenizers), `src/viz`, `examples/` (playground,
+`examples/yumon`), `tests/unit`, `tests/gpu`, `tests/features`. The Yumon tests skip when
+`public/models/yumon-pytorch-cp1` is missing.
 
 Backends implement a small kernel contract (`src/backend/types.ts`): unary, broadcast binary,
-strided copy, reduce, batched matmul, one-hot, fill. Broadcasting, transposes and dim
+strided copy, reduce, batched matmul, one-hot, gather, fill. Broadcasting, transposes and dim
 collapsing happen in the tensor layer, so kernels stay shape-agnostic.
 
 ## Known limits
 
-- f32 only. No Conv, Dropout, BatchNorm, embeddings or attention yet.
+- f32 only. No Conv, Dropout or BatchNorm yet. Attention is plain ops (no flash attention).
+- No KV cache: `examples/yumon` recomputes the whole prefix for every generated token.
+- Modules initialize their weights before `loadStateDict` replaces them, which is wasted work
+  when loading a checkpoint (Yumon: 1.7 s to build and load on the CPU backend).
 - One kernel launch per op, no fusion. An Adam step is 13 dispatches per parameter.
 - Matmul is a plain 16x16 shared-memory tile.
 - WebGPU runs in the browser only. Node gets the CPU backend.

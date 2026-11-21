@@ -1,0 +1,17 @@
+.ask { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; margin-bottom: 12px; }
+.ask #prompt { flex: 1 1 280px; min-width: 0; }
+.chat-grid { display: grid; gap: 14px; grid-template-columns: minmax(0, 2fr) minmax(220px, 1fr); }
+@media (max-width: 720px) { .chat-grid { grid-template-columns: minmax(0, 1fr); } }
+.transcript { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; align-content: start; min-height: 120px; }
+.transcript li { padding: 8px 12px; border: 1px solid var(--border); border-radius: 8px; overflow-wrap: anywhere; white-space: pre-wrap; }
+.transcript li.human { background: var(--bg); }
+.transcript li .who { display: block; font-size: 12px; color: var(--muted); margin-bottom: 2px; }
+.transcript li .meta { display: block; font-size: 12px; color: var(--muted); margin-top: 4px; font-variant-numeric: tabular-nums; }
+.panel { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+.panel h3 { margin: 0; font-size: 14px; }
+.panel p { margin: 2px 0 8px; font-size: 12px; }
+.candidates { list-style: none; margin: 0; padding: 0; display: grid; gap: 4px; font-size: 13px; }
+.candidates li { display: grid; grid-template-columns: 7em minmax(0, 1fr) 3.5em; gap: 8px; align-items: center; }
+.candidates .tok { font-family: ui-monospace, monospace; white-space: pre; overflow: hidden; text-overflow: ellipsis; }
+.candidates .bar { height: 8px; border-radius: 4px; background: var(--accent); justify-self: start; }
+.candidates .p { text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); }

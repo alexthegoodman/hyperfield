@@ -1,5 +1,6 @@
-import { uniform } from "../random.ts";
-import { type Tensor, linear } from "../tensor.ts";
+import { randn, uniform } from "../random.ts";
+import { type Tensor, linear, ones } from "../tensor.ts";
+import { embedding, silu } from "./functional.ts";
 import { Module, Parameter } from "./module.ts";
 
 export interface LinearOptions {
@@ -39,6 +40,59 @@ export class Linear extends Module {
   }
 }
 
+/** Lookup table: integer ids [...] (as floats) -> rows [..., dim]. Weight is N(0, 1), as in PyTorch. */
+export class Embedding extends Module {
+  readonly numEmbeddings: number;
+  readonly embeddingDim: number;
+  readonly weight: Parameter;
+
+  constructor(numEmbeddings: number, embeddingDim: number) {
+    super();
+    this.numEmbeddings = numEmbeddings;
+    this.embeddingDim = embeddingDim;
+    using w = randn([numEmbeddings, embeddingDim]);
+    this.weight = new Parameter(w);
+    this.weight.name = "weight";
+  }
+
+  forward(ids: Tensor): Tensor {
+    return embedding(ids, this.weight);
+  }
+
+  protected extraRepr(): string {
+    return `${this.numEmbeddings}, ${this.embeddingDim}`;
+  }
+}
+
+export interface RMSNormOptions {
+  /** Added to the mean square. Default: f32 machine epsilon, as PyTorch. */
+  eps?: number;
+}
+
+/** x / sqrt(mean(x², last dim) + eps) * weight. */
+export class RMSNorm extends Module {
+  readonly size: number;
+  readonly eps: number;
+  readonly weight: Parameter;
+
+  constructor(size: number, { eps = 2 ** -23 }: RMSNormOptions = {}) {
+    super();
+    this.size = size;
+    this.eps = eps;
+    using w = ones([size]);
+    this.weight = new Parameter(w);
+    this.weight.name = "weight";
+  }
+
+  forward(x: Tensor): Tensor {
+    return x.mul(x.square().mean(-1, true).add(this.eps).rsqrt()).mul(this.weight);
+  }
+
+  protected extraRepr(): string {
+    return `${this.size}, eps=${this.eps}`;
+  }
+}
+
 export class ReLU extends Module {
   forward(x: Tensor): Tensor {
     return x.relu();
@@ -48,6 +102,13 @@ export class ReLU extends Module {
 export class Sigmoid extends Module {
   forward(x: Tensor): Tensor {
     return x.sigmoid();
+  }
+}
+
+/** x * sigmoid(x), a.k.a. swish. */
+export class SiLU extends Module {
+  forward(x: Tensor): Tensor {
+    return silu(x);
   }
 }
 

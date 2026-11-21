@@ -14,6 +14,8 @@ export { WebGpuBackend } from "./backend/webgpu.ts";
 export * as nn from "./nn/index.ts";
 export * as optim from "./optim.ts";
 export * as data from "./data/index.ts";
+export * as io from "./io/index.ts";
+export * as text from "./text/index.ts";
 export { Metrics } from "./metrics.ts";
 export type { MetricPoint, MetricsListener } from "./metrics.ts";
 

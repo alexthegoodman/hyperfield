@@ -182,6 +182,21 @@ export class CpuBackend implements Backend {
     return s;
   }
 
+  gather(a: Storage, index: Storage, outer: number, dim: number, inner: number, n: number): Storage {
+    const [s, out] = this.alloc(outer * n * inner);
+    const x = sto(a);
+    const idx = sto(index);
+    for (let o = 0; o < outer; o++) {
+      for (let i = 0; i < n; i++) {
+        const r = Math.round(idx[i]);
+        if (r < 0 || r >= dim) continue;
+        const src = (o * dim + r) * inner;
+        out.set(x.subarray(src, src + inner), (o * n + i) * inner);
+      }
+    }
+    return s;
+  }
+
   flush(): void {}
 
   stats(): BackendStats {

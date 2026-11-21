@@ -462,6 +462,32 @@ export class Tensor implements Disposable {
     const s = this.backend.oneHot(this.storage, this.size, classes);
     return Tensor.fromStorage(this.backend, s, [...this.shape, classes]);
   }
+
+  /**
+   * Rows of `dim` picked by a 1D tensor of integer indices (as floats), like
+   * `torch.index_select`. Out-of-range indices (e.g. -1) give zeros. Differentiable in
+   * `this`; the backward pass is a one-hot matmul, so it costs index.size * shape[dim].
+   */
+  indexSelect(dim: number, index: Tensor): Tensor {
+    if (index.rank !== 1) throw new Error(`indexSelect needs a 1D index, got ${fmtShape(index.shape)}`);
+    const d = normAxis(dim, this.rank);
+    const outer = numel(this.shape.slice(0, d));
+    const inner = numel(this.shape.slice(d + 1));
+    const rows = this.shape[d];
+    const n = index.size;
+    const s = this.backend.gather(this.storage, index.storage, outer, rows, inner, n);
+    const shape = this.shape.map((v, i) => (i === d ? n : v));
+    const out = Tensor.fromStorage(this.backend, s, shape);
+    return record(out, "indexSelect", [this], (g) => {
+      const pick = index.oneHot(rows).T; // [rows, n]
+      return [pick.matmul(g.reshape([outer, n, inner])).reshape(this.shape)];
+    });
+  }
+
+  /** 1 / sqrt(x). */
+  rsqrt(): Tensor {
+    return this.sqrt().reciprocal();
+  }
 }
 
 /**

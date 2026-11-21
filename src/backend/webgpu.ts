@@ -2,6 +2,7 @@ import { numel } from "../shape.ts";
 import type { Backend, BackendStats, BinaryOp, MatmulDims, ReduceOp, Storage, UnaryOp } from "./types.ts";
 import {
   FILL,
+  GATHER,
   MATMUL,
   ONE_HOT,
   STRIDED_COPY,
@@ -247,6 +248,11 @@ export class WebGpuBackend implements Backend {
 
   oneHot(labels: Storage, n: number, classes: number): Storage {
     return this.elementwise("onehot", () => ONE_HOT, n * classes, [n * classes, classes], { a: labels });
+  }
+
+  gather(a: Storage, index: Storage, outer: number, dim: number, inner: number, n: number): Storage {
+    const total = outer * n * inner;
+    return this.elementwise("gather", () => GATHER, total, [total, dim, inner, n], { a, b: index });
   }
 
   reduce(op: ReduceOp, a: Storage, kept: number[], keptStrides: number[], red: number[], redStrides: number[]): Storage {

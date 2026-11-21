@@ -154,6 +154,26 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   out[i] = select(0.0, 1.0, i32(round(a[i / c])) == i32(i % c));
 }`;
 
+/** info: [total, dim, inner, n]; a[outer, dim, inner], b = index[n]. */
+export const GATHER = /* wgsl */ `
+@group(0) @binding(0) var<storage, read> info: array<u32>;
+@group(0) @binding(1) var<storage, read> a: array<f32>;
+@group(0) @binding(3) var<storage, read> b: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out: array<f32>;
+${LINEAR_ID}
+@compute @workgroup_size(${WG})
+fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
+  let i = linearId(gid, nwg);
+  if (i >= info[0]) { return; }
+  let dim = info[1]; let inner = info[2]; let n = info[3];
+  let j = i % inner;
+  let row = i / inner;
+  let o = row / n;
+  let r = i32(round(b[row % n]));
+  if (r < 0 || u32(r) >= dim) { out[i] = 0.0; return; }
+  out[i] = a[(o * dim + u32(r)) * inner + j];
+}`;
+
 // info: [nOut, nRed, kRank, rRank, kShape, kStrides, rShape, rStrides]
 const REDUCE_OFFSETS = /* wgsl */ `
 fn keptOffset(o: u32) -> u32 {

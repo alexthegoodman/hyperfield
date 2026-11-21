@@ -135,6 +135,19 @@ describe("shape op parity", () => {
     await parity((x) => x.expand([6, 4, 5]), [[4, 1]]);
     await parity((x) => x.oneHot(10), [[64]], { grad: false, ints: 10 });
   });
+
+  it("indexSelect (gather) with repeats and out-of-range ids", async () => {
+    // Built inside each run so the index lives on that run's backend.
+    const ids = () => hf.tensor([3, 0, 3, -1, 7, 2]);
+    await parity((x) => x.indexSelect(0, ids()), [[8, 33]]);
+    await parity((x) => x.indexSelect(1, ids()), [[4, 8, 5]]);
+    await parity((x) => x.indexSelect(-1, ids()), [[3, 8]]);
+    await parity((x) => hf.nn.F.embedding(hf.tensor([[1, 4], [4, 9]]), x), [[10, 16]]);
+  });
+
+  it("causal attention", async () => {
+    await parity((q, k, v) => hf.nn.F.scaledDotProductAttention(q, k, v, { isCausal: true }), [[2, 3, 17, 8], [2, 3, 17, 8], [2, 3, 17, 8]]);
+  });
 });
 
 describe("matmul parity", () => {

@@ -65,6 +65,11 @@ export interface Backend {
   matmul(a: Storage, b: Storage, dims: MatmulDims): Storage;
   /** labels[n] (integer-valued f32) -> out[n, classes]. */
   oneHot(labels: Storage, n: number, classes: number): Storage;
+  /**
+   * Index select on a contiguous a[outer, dim, inner]: out[o, i, j] = a[o, index[i], j] for
+   * `index[n]` (integer-valued f32). Out-of-range indices give zeros.
+   */
+  gather(a: Storage, index: Storage, outer: number, dim: number, inner: number, n: number): Storage;
 
   /** Submit queued work. No-op for synchronous backends. */
   flush(): void;

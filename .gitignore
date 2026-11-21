@@ -23,8 +23,9 @@ dist-ssr
 *.sln
 *.sw?
 
-# Downloaded datasets (npm run fetch:mnist)
+# Downloaded datasets (npm run fetch:mnist) and linked checkpoints (npm run link:yumon)
 public/data/
+public/models/
 
 # Test output
 .vitest/

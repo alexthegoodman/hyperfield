@@ -1,0 +1,83 @@
+import { beforeAll, describe, expect, it } from "vitest";
+import * as hf from "../../src/index.ts";
+import { type Yumon, type YumonConfig, argmax, fromStateDict, generate, promptIds } from "../../examples/yumon/model.ts";
+
+/**
+ * The Yumon decoder port against PyTorch (scripts/yumon_reference.py). Needs the checkpoint
+ * in public/models/yumon-pytorch-cp1 (npm run link:yumon, then the reference script).
+ */
+// node:fs without @types/node (the project typechecks against the DOM only).
+const fs: { existsSync(p: URL): boolean; readFileSync(p: URL): Uint8Array; readFileSync(p: URL, enc: "utf8"): string } = await import("node:" + "fs");
+const file = (name: string) => new URL(`../../public/models/yumon-pytorch-cp1/${name}`, import.meta.url);
+/** scripts/yumon_reference.py GREEDY_TOKENS. */
+const GREEDY_TOKENS = 40;
+const have = fs.existsSync(file("reference.json")) && fs.existsSync(file("model.pt"));
+
+interface Reference {
+  tokenizer: { text: string; ids: number[]; decoded: string }[];
+  logits: { tokens: number[]; logits: number[][]; stages: Record<string, number[][]> }[];
+  greedy: { prompt: string; promptIds: number[]; ids: number[]; text: string }[];
+}
+
+function maxErr(a: ArrayLike<number>, b: number[][]): number {
+  const flat = b.flat();
+  expect(a.length).toBe(flat.length);
+  let worst = 0;
+  for (let i = 0; i < flat.length; i++) worst = Math.max(worst, Math.abs(a[i] - flat[i]));
+  return worst;
+}
+
+describe.skipIf(!have)("yumon decoder (CPU) vs PyTorch", () => {
+  let ref: Reference;
+  let yumon: Yumon;
+
+  beforeAll(async () => {
+    await hf.init({ backend: "cpu" });
+    ref = JSON.parse(fs.readFileSync(file("reference.json"), "utf8"));
+    const t0 = performance.now();
+    const config = JSON.parse(fs.readFileSync(file("config.json"), "utf8")).model as YumonConfig;
+    const tokenizer = hf.text.Tokenizer.fromJSON(fs.readFileSync(file("tokenizer.json"), "utf8"));
+    const weights = hf.io.loadTorch(fs.readFileSync(file("model.pt")));
+    const t1 = performance.now();
+    yumon = { config, tokenizer, model: fromStateDict(config, weights) };
+    console.log(`[yumon] read model.pt in ${(t1 - t0).toFixed(0)} ms, built + loaded in ${(performance.now() - t1).toFixed(0)} ms, ${yumon.model.numParameters()} params`);
+  }, 120_000);
+
+  it("tokenizes like tokenizers", () => {
+    for (const c of ref.tokenizer) {
+      expect(yumon.tokenizer.encode(c.text, { addSpecialTokens: false }), c.text).toEqual(c.ids);
+      expect(yumon.tokenizer.decode(c.ids, { skipSpecialTokens: false })).toBe(c.decoded);
+    }
+    expect(promptIds(yumon.tokenizer, ref.greedy[0].prompt)).toEqual(ref.greedy[0].promptIds);
+  });
+
+  it("matches PyTorch logits and hidden states", async () => {
+    for (const [n, c] of ref.logits.entries()) {
+      const stages: Record<string, number> = {};
+      const t0 = performance.now();
+      const logits = hf.scope(() =>
+        hf.noGrad(() => {
+          const out = yumon.model.logits(hf.tensor(Float32Array.from(c.tokens), [1, c.tokens.length]), {
+            onStage: (name, h) => (stages[name] = maxErr(h.dataSync(), c.stages[name])),
+          });
+          return out.dataSync();
+        }),
+      );
+      const ms = performance.now() - t0;
+      const err = maxErr(logits, c.logits);
+      const agree = c.logits.filter((row, i) => argmax(logits.subarray(i * row.length, (i + 1) * row.length)) === argmax(Float32Array.from(row))).length;
+      console.log(`[yumon] case ${n}: ${c.tokens.length} tokens in ${ms.toFixed(0)} ms, max |logit err| ${err.toExponential(2)}, argmax agrees ${agree}/${c.tokens.length}`);
+      console.log(`[yumon]   stage errors ${Object.entries(stages).map(([k, v]) => `${k}=${v.toExponential(1)}`).join(" ")}`);
+      expect(err).toBeLessThan(1e-4);
+      expect(agree).toBe(c.tokens.length);
+    }
+  }, 120_000);
+
+  it("greedy decoding reproduces PyTorch's text", async () => {
+    const g = ref.greedy[0];
+    const out = await generate(yumon, g.promptIds, { maxTokens: GREEDY_TOKENS, temperature: 0 });
+    console.log(`[yumon] "${g.prompt}" -> "${out.text}" (${out.stepTimes.length} steps, ${(out.stepTimes.reduce((a, b) => a + b, 0) / out.stepTimes.length * 1000).toFixed(0)} ms/token)`);
+    expect(out.ids).toEqual(g.ids);
+    expect(out.text).toBe(g.text);
+  }, 300_000);
+});

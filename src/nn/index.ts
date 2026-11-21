@@ -1,5 +1,6 @@
-export { Module, Parameter } from "./module.ts";
+export { Module, Parameter, Buffer } from "./module.ts";
 export type { ForwardHook, StateDict } from "./module.ts";
-export { Linear, ReLU, Sigmoid, Tanh, Identity, Flatten, Sequential } from "./layers.ts";
-export type { LinearOptions } from "./layers.ts";
+export { Linear, Embedding, RMSNorm, ReLU, SiLU, Sigmoid, Tanh, Identity, Flatten, Sequential } from "./layers.ts";
+export type { LinearOptions, RMSNormOptions } from "./layers.ts";
+export type { AttentionOptions } from "./functional.ts";
 export * as F from "./functional.ts";

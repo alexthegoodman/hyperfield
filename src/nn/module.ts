@@ -1,5 +1,5 @@
 import { keep, noGrad } from "../engine.ts";
-import { fmtShape } from "../shape.ts";
+import { fmtShape, shapeEq } from "../shape.ts";
 import { Tensor, tensor } from "../tensor.ts";
 
 /** A trainable tensor. Lives until its module is disposed - scopes never clean it up. */
@@ -7,6 +7,21 @@ export class Parameter extends Tensor {
   readonly isParameter = true;
   constructor(data: Tensor) {
     super(data._retainRef(), data.shape, true);
+    keep(this);
+  }
+}
+
+/**
+ * Non-trainable state saved with the module (running stats, fixed projections, lookup
+ * tables), like PyTorch's `register_buffer`. Kept out of `parameters()`, so optimizers skip
+ * it; `persistent: false` also keeps it out of state dicts.
+ */
+export class Buffer extends Tensor {
+  readonly isBuffer = true;
+  readonly persistent: boolean;
+  constructor(data: Tensor, { persistent = true } = {}) {
+    super(data._retainRef(), data.shape, false);
+    this.persistent = persistent;
     keep(this);
   }
 }
@@ -66,6 +81,20 @@ export abstract class Module<In = Tensor, Out = Tensor> implements Disposable {
     return out;
   }
 
+  namedBuffers(prefix = ""): [string, Buffer][] {
+    const out: [string, Buffer][] = [];
+    for (const [key, value] of Object.entries(this)) {
+      if (value instanceof Buffer) out.push([prefix + key, value]);
+    }
+    for (const [name, child] of this.namedChildren()) out.push(...child.namedBuffers(`${prefix}${name}.`));
+    return out;
+  }
+
+  /** Parameters and persistent buffers - everything a state dict holds. */
+  namedState(): [string, Tensor][] {
+    return [...this.namedParameters(), ...this.namedBuffers().filter(([, b]) => b.persistent)];
+  }
+
   parameters(): Parameter[] {
     return this.namedParameters().map(([, p]) => p);
   }
@@ -86,12 +115,12 @@ export abstract class Module<In = Tensor, Out = Tensor> implements Disposable {
 
   async stateDict(): Promise<StateDict> {
     const out: StateDict = {};
-    for (const [name, p] of this.namedParameters()) out[name] = { shape: [...p.shape], data: await p.data() };
+    for (const [name, p] of this.namedState()) out[name] = { shape: [...p.shape], data: await p.data() };
     return out;
   }
 
   loadStateDict(state: StateDict, { strict = true } = {}): void {
-    const params = new Map(this.namedParameters());
+    const params = new Map(this.namedState());
     if (strict) {
       const missing = [...params.keys()].filter((k) => !(k in state));
       const extra = Object.keys(state).filter((k) => !params.has(k));
@@ -103,17 +132,18 @@ export abstract class Module<In = Tensor, Out = Tensor> implements Disposable {
       for (const [name, entry] of Object.entries(state)) {
         const p = params.get(name);
         if (!p) continue;
-        const t = tensor(entry.data, entry.shape, { backend: p.backend });
-        if (t.size !== p.size) throw new Error(`loadStateDict: ${name} is ${fmtShape(entry.shape)}, expected ${fmtShape(p.shape)}`);
+        if (!shapeEq(entry.shape, p.shape) || entry.data.length !== p.size) throw new Error(`loadStateDict: ${name} is ${fmtShape(entry.shape)}, expected ${fmtShape(p.shape)}`);
+        const t = tensor(entry.data, p.shape, { backend: p.backend });
         p.assign_(t);
         t.dispose();
       }
     });
   }
 
-  /** Free every parameter (and its grad). */
+  /** Free every parameter (and its grad) and buffer. */
   dispose(): void {
     for (const p of this.parameters()) p.dispose();
+    for (const [, b] of this.namedBuffers()) b.dispose();
   }
 
   [Symbol.dispose](): void {

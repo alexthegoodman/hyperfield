@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Yumon Inference</title>
+    <link rel="stylesheet" href="/examples/style.css" />
+    <link rel="stylesheet" href="/examples/yumon/yumon.css" />
+  </head>
+  <body>
+    <header>
+      <h1>Hyperfield <span>Yumon decoder</span></h1>
+      <div class="backend">
+        <label>backend
+          <select id="backend">
+            <option value="auto">auto</option>
+            <option value="webgpu">webgpu</option>
+            <option value="cpu">cpu</option>
+          </select>
+        </label>
+        <span id="adapter" class="muted"></span>
+      </div>
+    </header>
+
+    <main>
+      <section id="yumon">
+        <div class="section-head">
+          <h2>Chat</h2>
+          <p id="model-info" class="muted">PyTorch checkpoint loaded straight from <code>model.pt</code>. Needs <code>npm run link:yumon</code>.</p>
+          <span id="yumon-status" class="status" data-status="idle"></span>
+        </div>
+        <form id="ask" class="ask">
+          <input id="prompt" type="text" placeholder="Ask Yumon something" autocomplete="off" />
+          <label>temperature <input id="temperature" type="number" min="0" max="2" step="0.1" value="0.9" /></label>
+          <label>top-k <input id="topk" type="number" min="1" max="100" value="10" /></label>
+          <label>max tokens <input id="max-tokens" type="number" min="1" max="250" value="120" /></label>
+          <button id="send" type="submit" disabled>Send</button>
+        </form>
+        <div class="chat-grid">
+          <ol id="transcript" class="transcript"></ol>
+          <div class="panel">
+            <h3>First reply token</h3>
+            <p class="muted">Top 10 after temperature, from the logits at the last prompt position.</p>
+            <ol id="candidates" class="candidates"></ol>
+          </div>
+        </div>
+      </section>
+    </main>
+    <script type="module" src="/examples/yumon/main.ts"></script>
+  </body>
+</html>

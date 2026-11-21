@@ -1,5 +1,5 @@
 import { noGrad } from "../engine.ts";
-import type { Tensor } from "../tensor.ts";
+import { type Tensor, tensor } from "../tensor.ts";
 
 export { linear } from "../tensor.ts";
 
@@ -12,6 +12,47 @@ function reduce(t: Tensor, reduction: Reduction): Tensor {
 export const relu = (x: Tensor) => x.relu();
 export const sigmoid = (x: Tensor) => x.sigmoid();
 export const tanh = (x: Tensor) => x.tanh();
+export const silu = (x: Tensor) => x.mul(x.sigmoid());
+
+/** Rows of `weight` [num, dim] for integer ids of any shape -> [...ids.shape, dim]. */
+export function embedding(ids: Tensor, weight: Tensor): Tensor {
+  const flat = ids.rank === 1 ? ids : ids.reshape([-1]);
+  const rows = weight.indexSelect(0, flat);
+  return ids.rank === 1 ? rows : rows.reshape([...ids.shape, weight.shape[1]]);
+}
+
+/**
+ * Masked-out score. Finite so exp() underflows to exactly 0 on every backend (WGSL leaves
+ * math on infinities undefined); a fully masked row comes out uniform instead of NaN.
+ */
+const MASKED = -1e30;
+
+export interface AttentionOptions {
+  /** Hide keys after each query (top-left aligned, as PyTorch). */
+  isCausal?: boolean;
+  /** Additive mask broadcastable to [..., L, S]. */
+  attnMask?: Tensor;
+  /** Default 1 / sqrt(E). */
+  scale?: number;
+}
+
+/**
+ * softmax(q kᵀ * scale + mask) v for q [..., L, E], k [..., S, E], v [..., S, Ev], like
+ * `F.scaled_dot_product_attention` (no dropout). Plain ops, so it is differentiable.
+ */
+export function scaledDotProductAttention(q: Tensor, k: Tensor, v: Tensor, { isCausal = false, attnMask, scale }: AttentionOptions = {}): Tensor {
+  const L = q.shape[q.rank - 2];
+  const S = k.shape[k.rank - 2];
+  const s = scale ?? 1 / Math.sqrt(q.shape[q.rank - 1]);
+  let scores = q.mul(s).matmul(k.transpose(-2, -1));
+  if (isCausal) {
+    const mask = new Float32Array(L * S);
+    for (let i = 0; i < L; i++) mask.fill(MASKED, i * S + i + 1, (i + 1) * S);
+    scores = scores.add(tensor(mask, [L, S], { backend: q.backend }));
+  }
+  if (attnMask) scores = scores.add(attnMask);
+  return softmax(scores, -1).matmul(v);
+}
 
 /** Numerically stable log(softmax(x)) along `dim`. */
 export function logSoftmax(x: Tensor, dim = -1): Tensor {
