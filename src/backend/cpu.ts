@@ -220,6 +220,22 @@ export class CpuBackend implements Backend {
     return s;
   }
 
+  scatterAdd(g: Storage, index: Storage, outer: number, dim: number, inner: number, n: number): Storage {
+    const [s, out] = this.alloc(outer * dim * inner);
+    const x = sto(g);
+    const idx = sto(index);
+    for (let o = 0; o < outer; o++) {
+      for (let i = 0; i < n; i++) {
+        const r = Math.round(idx[i]);
+        if (r < 0 || r >= dim) continue;
+        const dst = (o * dim + r) * inner;
+        const src = (o * n + i) * inner;
+        for (let j = 0; j < inner; j++) out[dst + j] += x[src + j];
+      }
+    }
+    return s;
+  }
+
   concat(a: Storage, b: Storage, outer: number, aInner: number, bInner: number): Storage {
     const w = aInner + bInner;
     const [s, out] = this.alloc(outer * w);

@@ -83,6 +83,12 @@ export interface Backend {
    * `index[n]` (integer-valued f32). Out-of-range indices give zeros.
    */
   gather(a: Storage, index: Storage, outer: number, dim: number, inner: number, n: number): Storage;
+  /**
+   * The adjoint of gather: out[outer, dim, inner] starts at zero and out[o, index[i], j] +=
+   * g[o, i, j] for g[outer, n, inner]. Out-of-range indices are skipped. On WebGPU the adds
+   * are atomic, so the order (and the last bits of a repeated row's sum) can vary.
+   */
+  scatterAdd(g: Storage, index: Storage, outer: number, dim: number, inner: number, n: number): Storage;
   /** out[o] = [a[o], b[o]] for contiguous a[outer, aInner], b[outer, bInner]. */
   concat(a: Storage, b: Storage, outer: number, aInner: number, bInner: number): Storage;
   /**

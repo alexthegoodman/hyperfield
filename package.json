@@ -1,6 +1,6 @@
 {
   "name": "hyperfield",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A lightweight, WebGPU-first machine learning library for TypeScript with a PyTorch-style API and built-in training visualizations.",
   "license": "MIT",
   "repository": {

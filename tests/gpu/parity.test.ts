@@ -145,6 +145,26 @@ describe("shape op parity", () => {
     await parity((x) => hf.nn.F.embedding(hf.tensor([[1, 4], [4, 9]]), x), [[10, 16]]);
   });
 
+  it("indexSelect backward with heavy row contention (atomic scatter-add)", async () => {
+    const ids = () => hf.tensor(Float32Array.from({ length: 4096 }, (_, i) => (i * 7) % 5));
+    await parity((x) => x.indexSelect(0, ids()), [[6, 3]], { tol: 1e-3 });
+  });
+
+  it("causalConv1d and an Engram layer (hc 2, cached second chunk)", async () => {
+    await parity((x, w, h) => hf.nn.F.causalConv1d(x, w, { dilation: 3, history: h }), [[2, 11, 5], [5, 1, 4], [2, 9, 5]]);
+    const ids = [4, 9, 1, 4, 9, 1, 7, 0, 3, 3, 8, 2, 4, 9, 6, 6, 1, 0];
+    await parity(
+      (x) => {
+        hf.manualSeed(3);
+        const e = new hf.nn.Engram({ layerId: 1, hiddenSize: 8, hcMult: 2, embedPerNgram: 8, headsPerNgram: 2, tableSizes: [37, 41], vocabSize: 10, convInit: "uniform" });
+        using cache = new hf.nn.KVCache();
+        e.call({ hidden: x.indexSelect(1, hf.arange(0, 5)), ids: [...ids.slice(0, 5), ...ids.slice(9, 14)], cache });
+        return e.call({ hidden: x.indexSelect(1, hf.arange(5, 9)), ids: [...ids.slice(5, 9), ...ids.slice(14, 18)], cache });
+      },
+      [[2, 9, 2, 8]],
+    );
+  });
+
   it("cat (concat)", async () => {
     await parity((a, b) => hf.cat([a, b], 1), [[3, 5, 7], [3, 300, 7]]);
     await parity((a, b, c) => hf.cat([a, b, c], -1), [[4, 2], [4, 1], [4, 33]]);

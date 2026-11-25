@@ -10,6 +10,7 @@ import { type Tensor, cat } from "../tensor.ts";
 export class KVCache implements Disposable {
   private readonly kv = new Map<string | number, [Tensor, Tensor]>();
   private readonly extra = new Map<string, Tensor>();
+  private readonly host = new Map<string, unknown>();
 
   /** Cached positions (read before a forward pass; layers grow it as they append). */
   get length(): number {
@@ -39,7 +40,17 @@ export class KVCache implements Disposable {
     if (prev && prev !== t) prev.dispose();
   }
 
+  /** Host-side state (plain values, e.g. the last token ids an Engram layer hashes over). */
+  getHost<T>(key: string): T | undefined {
+    return this.host.get(key) as T | undefined;
+  }
+
+  setHost(key: string, value: unknown): void {
+    this.host.set(key, value);
+  }
+
   dispose(): void {
+    this.host.clear();
     for (const [k, v] of this.kv.values()) {
       k.dispose();
       v.dispose();

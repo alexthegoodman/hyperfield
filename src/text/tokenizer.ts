@@ -150,7 +150,8 @@ export class Tokenizer {
       }
       bytes.push(...(ok ? mapped : utf8.encode(tok)));
     }
-    return new TextDecoder().decode(new Uint8Array(bytes));
+    // ignoreBOM: a token that is U+FEFF must decode to it, as in tokenizers.
+    return new TextDecoder("utf-8", { ignoreBOM: true }).decode(new Uint8Array(bytes));
   }
 
   private splitAdded(text: string, normalized: boolean): (string | number)[] {
@@ -249,6 +250,30 @@ function preTokenizer(p: Json | null): { split: (s: string) => string[]; byteLev
     }
     case "Whitespace":
       return { byteLevel: false, split: (s) => s.match(/\w+|[^\w\s]+/gu) ?? [] };
+    case "Split": {
+      // Llama 3 / Qwen / DeepSeek-V3 style: matches become their own pieces ("Isolated"), or
+      // are dropped ("Removed"); the text between matches is kept as pieces too.
+      if (p.invert) throw new Error("Tokenizer: inverted Split is not supported");
+      if (p.behavior !== "Isolated" && p.behavior !== "Removed") throw new Error(`Tokenizer: Split behavior ${p.behavior} is not supported`);
+      const src: string = p.pattern.Regex ?? p.pattern.String.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const re = new RegExp(src, "gu");
+      const keep = p.behavior === "Isolated";
+      return {
+        byteLevel: false,
+        split: (s) => {
+          const out: string[] = [];
+          let at = 0;
+          for (const m of s.matchAll(re)) {
+            if (!m[0]) continue;
+            if (m.index > at) out.push(s.slice(at, m.index));
+            if (keep) out.push(m[0]);
+            at = m.index + m[0].length;
+          }
+          if (at < s.length) out.push(s.slice(at));
+          return out;
+        },
+      };
+    }
     case "Sequence": {
       const parts = p.pretokenizers.map(preTokenizer);
       return {

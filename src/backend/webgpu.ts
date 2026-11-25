@@ -4,6 +4,7 @@ import {
   CONCAT,
   FILL,
   GATHER,
+  SCATTER_ADD,
   MATMUL,
   ONE_HOT,
   STRIDED_COPY,
@@ -263,6 +264,13 @@ export class WebGpuBackend implements Backend {
   gather(a: Storage, index: Storage, outer: number, dim: number, inner: number, n: number): Storage {
     const total = outer * n * inner;
     return this.elementwise("gather", () => GATHER, total, [total, dim, inner, n], { a, b: index });
+  }
+
+  scatterAdd(g: Storage, index: Storage, outer: number, dim: number, inner: number, n: number): Storage {
+    const out = this.fill(outer * dim * inner, 0) as GpuStorage;
+    const total = outer * n * inner;
+    if (!total) return out;
+    return this.dispatch(this.pipeline("scatteradd", () => SCATTER_ADD), [total, dim, inner, n], { a: g, b: index }, out, Math.ceil(total / WG));
   }
 
   concat(a: Storage, b: Storage, outer: number, aInner: number, bInner: number): Storage {

@@ -1,6 +1,6 @@
 import { noGrad } from "../engine.ts";
 import { QTensor, qembedding, qlinear } from "../quant/core.ts";
-import { type Tensor, linear as linearF32, tensor } from "../tensor.ts";
+import { type Tensor, arange, cat, linear as linearF32, tensor, zeros } from "../tensor.ts";
 
 export type Reduction = "mean" | "sum" | "none";
 
@@ -24,6 +24,37 @@ export function embedding(ids: Tensor, weight: Tensor | QTensor): Tensor {
   const flat = ids.rank === 1 ? ids : ids.reshape([-1]);
   const rows = weight.indexSelect(0, flat);
   return ids.rank === 1 ? rows : rows.reshape([...ids.shape, weight.shape[1]]);
+}
+
+export interface CausalConvOptions {
+  /** Gap between taps (default 1). */
+  dilation?: number;
+  /** The (kernel - 1) * dilation positions before x, [b, pad, c]; zeros when omitted. */
+  history?: Tensor;
+}
+
+/**
+ * Depthwise causal conv over the sequence of x [b, s, c] with weight [c, 1, k], the layout of
+ * PyTorch's `Conv1d(c, c, k, groups=c, padding=(k - 1) * dilation)` with the output cut to s:
+ * y[t, c] = sum_j w[c, 0, j] * x[t - (k - 1 - j) * dilation, c]. Built from gathers, so it is
+ * differentiable in x, weight and history.
+ */
+export function causalConv1d(x: Tensor, weight: Tensor, { dilation = 1, history }: CausalConvOptions = {}): Tensor {
+  const [b, s, c] = x.shape;
+  if (weight.rank !== 3 || weight.shape[0] !== c || weight.shape[1] !== 1) {
+    throw new Error(`causalConv1d: weight [${weight.shape}] does not match ${c} channels`);
+  }
+  const k = weight.shape[2];
+  const pad = (k - 1) * dilation;
+  const backend = x.backend;
+  const xp = pad ? cat([history ?? zeros([b, pad, c], { backend }), x], 1) : x;
+  const w = weight.reshape([c, k]);
+  let y: Tensor | null = null;
+  for (let j = 0; j < k; j++) {
+    const tap = xp.indexSelect(1, arange(j * dilation, j * dilation + s, 1, { backend })).mul(w.indexSelect(1, tensor([j], [1], { backend })).reshape([c]));
+    y = y ? y.add(tap) : tap;
+  }
+  return y!;
 }
 
 /**

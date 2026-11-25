@@ -4,8 +4,9 @@ A lightweight machine learning library for TypeScript: PyTorch-style API, WebGPU
 training and inference, with progress bars, charts and network views built in. Part of
 Hypercube (Hyperbook, a JS notebook for eLearning, comes later).
 
-Status: milestone 1. MLPs train end to end on WebGPU and on a CPU reference backend, and the
-two agree step for step. Not published to npm yet. MIT licensed.
+Status: 0.2.0, on npm as `hyperfield`. MLPs train end to end on WebGPU and on a CPU reference
+backend, and the two agree step for step; PyTorch checkpoints, int8 / int4 weights, a KV cache
+and Engram layers on top. MIT licensed.
 
 ```ts
 import * as hf from "hyperfield";
@@ -50,7 +51,7 @@ i5-12500, Intel UHD Graphics 770 (integrated).
 
 Both backends classify the same 9441 test digits correctly after one epoch, and their final
 losses match to six significant figures. Bundle size: `dist/index.js` + its shared chunk is
-about 91 kB minified (27 kB gzip), and `dist/viz.js` is 20 kB (7 kB gzip).
+about 102 kB minified (31 kB gzip) as of 0.2.0, and `dist/viz.js` is 20 kB (7 kB gzip).
 
 ## PyTorch checkpoints: the Yumon decoder
 
@@ -159,6 +160,50 @@ npm run quantize:yumon
   --eval-cache ../yumon-pet/training-cache/massive-2/pretrain/samples.bin
 ```
 
+## Engram layers
+
+`hf.nn.Engram` is DeepSeek's Engram module ([Cheng et al., 2026](https://arxiv.org/abs/2601.07372),
+[deepseek-ai/Engram](https://github.com/deepseek-ai/Engram)): hashed 2..N-gram embeddings of the
+surface tokens, a per-stream gate from the hidden state, and a short dilated causal conv.
+Parameter names follow the demo's `engram_demo_v1.py` (`multi_head_embedding.embedding.weight`,
+`key_projs.0.weight`, `short_conv.conv.weight`, ...), so its state dicts load unchanged.
+
+```ts
+const { lookup, size } = hf.text.compressVocab(tokenizer); // NFKC/lowercase/... merges
+const engram = new hf.nn.Engram({
+  layerId: 1, layerIds: [1, 15], hiddenSize: 1024, hcMult: 4, // hcMult 1 = plain [b, s, d] residual
+  maxNgram: 3, headsPerNgram: 8, embedPerNgram: 512, tableSizes: [size * 5, size * 5],
+  vocabSize: size, lookup, padId: lookup[padTokenId],
+});
+h = engram.call({ hidden: h, ids }).add(h); // ids: raw token ids [b, s] on the host
+```
+
+Hashing runs on the host (`nn.NgramHash`, exact int64 via BigInt, about 1 ms for 8 x 256 tokens):
+the row ids depend only on the tokens, which is what lets the paper prefetch tables from host
+memory. The demo draws its multipliers with numpy's generator; Hyperfield's own `Rng` gives
+different ones, so pass `multipliers` to match a trained model. The conv starts at zero
+(`convInit: "zeros"`, as the paper; the demo keeps PyTorch's Conv1d init, `"uniform"`). With a
+`KVCache` the layer carries its last `maxNgram - 1` token ids and conv inputs between steps.
+
+Checked against PyTorch 2.14.1 on the demo's classes (`scripts/engram_reference.py`, fixture in
+`tests/fixtures/`; two layers, 2 hyper-connection streams): hash ids identical, max output error
+4.8e-7, max gradient error 2.6e-6 (CPU backend). `compressVocab` matches the demo's
+CompressedTokenizer id for id: DeepSeek-V3's tokenizer goes from 128,815 to 98,627 ids (23.44%;
+the paper reports 23.43%), Yumon's 8,192 to 7,268 (11.3%, it is already lowercased).
+
+WebGPU, UHD 770, Chrome 157 (`tests/gpu/engram.test.ts`), one layer at width 256 with orders 2-3,
+8 heads each, 40,960 rows per head (10.6M parameters, 10.5M of them table), batch 8 x 256:
+
+| | median |
+| --- | --- |
+| forward | 24-27 ms |
+| forward + backward + Adam | 120-124 ms |
+| embedding backward, 2,048 rows into 40,960: one-hot matmul (0.1.0) | 439-481 ms |
+| the same with scatter-add (0.2.0) | 4.0-4.9 ms |
+
+The scatter-add uses a compare-exchange loop on the f32 bits (WGSL has no float atomics), so
+on WebGPU a row that many lookups hit sums in a varying order.
+
 ## Memory without `free()`
 
 GPU memory is invisible to the garbage collector, so Hyperfield gives you three layers:
@@ -185,7 +230,7 @@ frees each batch when the loop advances. Using a disposed tensor throws with its
 - reductions: `sum(dim?, keepdim?)`, `mean`, `max`, `argmax(dim)` (not differentiable)
 - shape: `reshape/view` (free), `flatten`, `squeeze`, `unsqueeze`, `permute`, `transpose`, `.T`,
   `expand`, `clone`, `detach`, `oneHot(classes)`, `indexSelect(dim, index)` (gather; out-of-range
-  indices give zeros)
+  indices give zeros; the backward pass is a scatter-add)
 - joining: `hf.cat(tensors, dim)`
 - linear algebra: `matmul` (PyTorch semantics, batched), `hf.linear(x, w, b)`
 - autograd: `backward(grad?, { retainGraph })`, `.grad`, `requiresGrad_()`, `hf.noGrad(fn)`
@@ -198,10 +243,13 @@ frees each batch when the loop advances. Using a disposed tensor throws with its
 `train`/`eval`), `Parameter`, `Buffer(t, { persistent })`, `Linear`, `Embedding`,
 `RMSNorm(size, { eps })`, `ReLU`, `SiLU`, `Sigmoid`, `Tanh`, `Identity`, `Flatten`, `Sequential`,
 `QLinear`, `QEmbedding`, `KVCache` (`append(layer, k, v)` -> full k / v, `length`, `get`/`set`
-for other per-layer state, `dispose()`; inference only).
+for other per-layer state, `getHost`/`setHost` for plain values, `dispose()`; inference only),
+`Engram` (`call({ hidden, ids, cache })`, `rows`, `gates`), `NgramHash` (`hash`, `primes`,
+`multipliers`), `MultiHeadEmbedding`, `ShortConv`, `CausalConv1d`.
 `nn.F`: `relu sigmoid tanh silu softmax logSoftmax mseLoss crossEntropy` (labels or soft targets),
 `binaryCrossEntropy`, `accuracy`, `linear` and `embedding` (f32 or quantized weights),
-`scaledDotProductAttention(q, k, v, { isCausal, attnMask, scale })`.
+`scaledDotProductAttention(q, k, v, { isCausal, attnMask, scale })`,
+`causalConv1d(x, weight, { dilation, history })` (depthwise; x [b, s, c], weight [c, 1, k]).
 
 **quant** `quantize(data, [rows, cols], { bits: 8 | 4, groupSize })` / `dequantize(q)` on the
 host, `QTensor.from(q)` (`dequantize()`, `data()`, `byteSize`, `dispose()`), `qlinear(x, w, b)`
@@ -217,9 +265,11 @@ unknown classes come back as `PickleObject`s. `loadSafetensors(bytes)` / `fetchS
 file: `I8` [rows, cols] or `U8` [rows, cols / 2] (int4, low nibble first) plus `<name>.scales` (`F16`).
 
 **text** `Tokenizer.fromJSON(json)` / `fromUrl(url)`: Hugging Face `tokenizer.json`, BPE models
-with ByteLevel/Whitespace pre-tokenizers, NFC/NFD/NFKC/NFKD/Lowercase/Strip normalizers, added
+with ByteLevel/Whitespace/Split pre-tokenizers, NFC/NFD/NFKC/NFKD/Lowercase/Strip normalizers, added
 tokens, TemplateProcessing. `encode(text, { addSpecialTokens })`, `decode(ids, { skipSpecialTokens })`
 (both default true, as in Python), `tokenOf(id)`, `tokenToId`, `vocabSize`.
+`compressVocab(tok)` -> `{ lookup, size, keys }` and `engramNormalize(text)`: Engram's tokenizer
+compression (the demo's normalizer).
 
 **optim** `SGD({ lr, momentum, weightDecay })`, `Adam({ lr, betas, eps, weightDecay, decoupled })`,
 `zeroGrad()`, `step()`, `dispose()`.
@@ -262,13 +312,13 @@ Layout: `src/tensor.ts` (tensor + autograd), `src/engine.ts` (scopes, grad mode)
 `public/models/yumon-pytorch-cp1` is missing.
 
 Backends implement a small kernel contract (`src/backend/types.ts`): unary, broadcast binary,
-strided copy, reduce, batched matmul, one-hot, gather, concat, fill, and the quantized gather and matmul. Broadcasting, transposes and dim
+strided copy, reduce, batched matmul, one-hot, gather, scatter-add, concat, fill, and the quantized gather and matmul. Broadcasting, transposes and dim
 collapsing happen in the tensor layer, so kernels stay shape-agnostic.
 
 ## Known limits
 
 - f32 activations only; weights can be int8 / int4 (weight-only, round-to-nearest, no
-  calibration, not trainable). No Conv, Dropout or BatchNorm yet. Attention is plain ops.
+  calibration, not trainable). No general Conv (only the depthwise causal one), Dropout or BatchNorm yet. Attention is plain ops.
 - Modules initialize their weights before `loadStateDict` replaces them, which is wasted work
   when loading a checkpoint (Yumon: 1.7 s to build and load on the CPU backend).
 - One kernel launch per op, no fusion. An Adam step is 13 dispatches per parameter; a cached

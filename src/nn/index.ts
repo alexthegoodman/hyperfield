@@ -4,5 +4,7 @@ export { Linear, Embedding, RMSNorm, ReLU, SiLU, Sigmoid, Tanh, Identity, Flatte
 export type { LinearOptions, RMSNormOptions } from "./layers.ts";
 export { QLinear, QEmbedding } from "./quantized.ts";
 export { KVCache } from "./cache.ts";
-export type { AttentionOptions } from "./functional.ts";
+export { Engram, NgramHash, MultiHeadEmbedding, ShortConv, CausalConv1d } from "./engram.ts";
+export type { EngramInput, EngramOptions, NgramHashOptions, ShortConvOptions, CausalConv1dOptions } from "./engram.ts";
+export type { AttentionOptions, CausalConvOptions } from "./functional.ts";
 export * as F from "./functional.ts";

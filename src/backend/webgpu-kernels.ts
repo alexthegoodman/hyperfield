@@ -174,6 +174,34 @@ fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg:
   out[i] = a[(o * dim + u32(r)) * inner + j];
 }`;
 
+// info: [total, dim, inner, n]; one thread per gradient element. WGSL has no float atomics,
+// so the add is a compare-exchange loop on the bits. out must be zero-filled first.
+export const SCATTER_ADD = /* wgsl */ `
+@group(0) @binding(0) var<storage, read> info: array<u32>;
+@group(0) @binding(1) var<storage, read> a: array<f32>;
+@group(0) @binding(3) var<storage, read> b: array<f32>;
+@group(0) @binding(2) var<storage, read_write> out: array<atomic<u32>>;
+${LINEAR_ID}
+@compute @workgroup_size(${WG})
+fn main(@builtin(global_invocation_id) gid: vec3u, @builtin(num_workgroups) nwg: vec3u) {
+  let i = linearId(gid, nwg);
+  if (i >= info[0]) { return; }
+  let dim = info[1]; let inner = info[2]; let n = info[3];
+  let j = i % inner;
+  let row = i / inner;
+  let o = row / n;
+  let r = i32(round(b[row % n]));
+  if (r < 0 || u32(r) >= dim) { return; }
+  let k = (o * dim + u32(r)) * inner + j;
+  let v = a[i];
+  var old = atomicLoad(&out[k]);
+  loop {
+    let res = atomicCompareExchangeWeak(&out[k], old, bitcast<u32>(bitcast<f32>(old) + v));
+    if (res.exchanged) { break; }
+    old = res.old_value;
+  }
+}`;
+
 // info: [total, aInner, bInner]
 export const CONCAT = /* wgsl */ `
 @group(0) @binding(0) var<storage, read> info: array<u32>;
