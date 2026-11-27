@@ -42,8 +42,19 @@ When("I start the comparison", async ({ page }) => {
 });
 
 When("the comparison has finished", async ({ page }) => {
+  // A full comparison takes minutes and the list reporter is silent until the end: log progress.
+  let last = 0;
   await expect
-    .poll(async () => page.evaluate(() => window.compare?.done || !!window.compare?.error), { timeout: 9 * 60_000, intervals: [1000] })
+    .poll(
+      async () => {
+        if (Date.now() - last > 20_000) {
+          last = Date.now();
+          console.log(`[compare] ${await page.locator("#status").textContent().catch(() => "?")}`);
+        }
+        return page.evaluate(() => window.compare?.done || !!window.compare?.error);
+      },
+      { timeout: 9 * 60_000, intervals: [1000] },
+    )
     .toBe(true);
   expect(await page.evaluate(() => window.compare.error ?? null)).toBeNull();
 });

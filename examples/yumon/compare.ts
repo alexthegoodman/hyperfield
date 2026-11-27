@@ -1,7 +1,8 @@
 import * as hf from "../../src/index.ts";
-import { type Variant, VARIANTS, type Yumon, fetchConfig, generate, loadYumon, promptIds, weightBytes, weightsFile } from "./model.ts";
+import { type Variant, VARIANTS, type Yumon, fetchConfig, generate, loadYumon, promptIds, rawPromptIds, weightBytes, weightsFile } from "./model.ts";
 
-// ?backend=webgpu&prompt=...&prompt=...&max=60&seed=7&temperature=0.9&eval=0
+// ?backend=webgpu&prompt=...&prompt=...&max=60&seed=7&temperature=0.9&eval=0&raw=1
+// raw=1 feeds each prompt as a plain continuation ([BOS] text), for Gherkin / pseudo-code checkpoints.
 // Nothing is fetched until the run button is clicked.
 const params = new URLSearchParams(location.search);
 const $ = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -12,6 +13,7 @@ const maxTokens = Number(params.get("max") ?? 60);
 const seed = Number(params.get("seed") ?? 7);
 const temperature = Number(params.get("temperature") ?? 0.9);
 const runEval = params.get("eval") !== "0";
+const raw = params.get("raw") === "1";
 /** The f32 file name comes from config.json (model.pt, or model.safetensors for Burn exports). */
 const configP = fetchConfig(modelUrl);
 const fileOf = async (v: Variant) => weightsFile(v, (await configP).weights);
@@ -20,6 +22,7 @@ interface Reply {
   prompt: string;
   mode: "greedy" | "sampled";
   variant: Variant;
+  promptIds: number[];
   ids: number[];
   text: string;
 }
@@ -207,7 +210,8 @@ async function main(): Promise<void> {
         const m = models[v]!;
         setStatus("running", `${v} ${mode}: ${prompt}`);
         const cell = card.querySelector<HTMLElement>(`[data-key="${mode}:${v}"]`)!;
-        const out = await generate(m, promptIds(m.tokenizer, prompt), {
+        const ids = raw ? rawPromptIds(m.tokenizer, prompt) : promptIds(m.tokenizer, prompt);
+        const out = await generate(m, ids, {
           maxTokens,
           temperature: mode === "greedy" ? 0 : temperature,
           topK: 10,
@@ -216,7 +220,7 @@ async function main(): Promise<void> {
         });
         cell.textContent = out.text || "(empty)";
         if (mode === "greedy") (times[v] ??= []).push(...out.stepTimes.slice(1));
-        window.compare.replies.push({ prompt, mode, variant: v, ids: out.ids, text: out.text });
+        window.compare.replies.push({ prompt, mode, variant: v, promptIds: ids, ids: out.ids, text: out.text });
       }
     }
   }
