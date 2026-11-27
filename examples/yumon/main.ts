@@ -1,5 +1,5 @@
 import * as hf from "../../src/index.ts";
-import { type Memory, TURN_STOPS, type Variant, type Yumon, chatPromptIds, cleanReply, decodeText, generate, loadYumon, topK, weightBytes, weightsFile } from "./model.ts";
+import { type Memory, TURN_STOPS, type Variant, type Yumon, chatPromptIds, cleanReply, decodeText, fetchConfig, generate, loadYumon, topK, weightBytes, weightsFile } from "./model.ts";
 
 // Nothing is fetched until Load model is clicked. URL params drive the BDD tests:
 // ?backend=webgpu&quant=int4&kv=0&memory=0&model=/models/yumon-pytorch-cp1/&prompt=How%20do%20plants%20grow%3F&temperature=0&seed=1
@@ -63,9 +63,10 @@ async function describeSelection(): Promise<void> {
   const variant = variantSel.value as Variant;
   const key = selectedKey();
   loadBtn.textContent = yumon ? (key === loadedKey ? "Reload" : `Load ${variant}`) : "Load model";
-  loadBtn.title = modelUrl + weightsFile(variant);
   try {
-    const res = await fetch(modelUrl + weightsFile(variant), { method: "HEAD" });
+    const file = weightsFile(variant, (await fetchConfig(modelUrl)).weights);
+    loadBtn.title = modelUrl + file;
+    const res = await fetch(modelUrl + file, { method: "HEAD" });
     const n = Number(res.headers.get("content-length"));
     // A dev server answers a missing file with index.html, which is not a size worth showing.
     const html = res.headers.get("content-type")?.includes("html");
@@ -86,7 +87,8 @@ async function load(): Promise<void> {
   const info = b instanceof hf.WebGpuBackend ? b.adapterInfo : null;
   $("adapter").textContent = info ? `${b.name} · ${[info.vendor, info.architecture, info.description].filter(Boolean).join(" ")}` : b.name;
   const variant = variantSel.value as Variant;
-  setStatus("loading", `loading ${modelUrl}${weightsFile(variant)}...`);
+  const file = weightsFile(variant, (await fetchConfig(modelUrl)).weights);
+  setStatus("loading", `loading ${modelUrl}${file}...`);
   const t0 = performance.now();
   yumon = await loadYumon(modelUrl, variant);
   await hf.sync();
@@ -99,11 +101,12 @@ async function load(): Promise<void> {
   window.yumon.fileBytes = yumon.fileBytes;
   window.yumon.weightBytes = weightBytes(yumon.model);
   $("model-info").textContent =
-    `${modelUrl}${weightsFile(variant)} · ${(yumon.fileBytes / 1e6).toFixed(1)} MB file, ${(window.yumon.weightBytes / 1e6).toFixed(1)} MB of weights on ${b.name} · ` +
+    `${modelUrl}${file} · ${(yumon.fileBytes / 1e6).toFixed(1)} MB file, ${(window.yumon.weightBytes / 1e6).toFixed(1)} MB of weights on ${b.name} · ` +
     `${(yumon.model.numParameters() / 1e6).toFixed(1)}M params · ${c.n_layers} layers, ${c.embed_dim} wide, ${c.attn_heads} heads, ` +
     `vocab ${c.vocab_size}, context ${c.max_seq_len}` +
     `${c.ngram ? ` · N-Grammer ${c.ngram.num_clusters}x${c.ngram.heads}` : ""}${c.jl_ffn_dim ? ` · JL ffn ${c.jl_ffn_dim}` : ""}` +
-    `${c.gated_attention && c.gated_attention !== "none" ? ` · ${c.gated_attention} gates` : ""}`;
+    `${c.gated_attention && c.gated_attention !== "none" ? ` · ${c.gated_attention} gates` : ""}` +
+    `${c.engram ? ` · Engram @${c.engram.layers.join(",")}` : ""}${c.loop ? ` · core ${c.loop.core.join("-")} x${c.loop.passes}` : ""}`;
   setStatus("ready", `loaded in ${(ms / 1000).toFixed(1)} s`);
   loadedKey = `${backendSel.value}:${variant}`;
   send.disabled = false;
@@ -126,7 +129,7 @@ function addTurn(who: "human" | "yumon", text: string): HTMLLIElement {
 }
 
 async function showCandidates(m: Yumon, ids: number[], temperature: number): Promise<void> {
-  const logits = await hf.scope(() => hf.noGrad(() => m.model.logits(hf.tensor(Float32Array.from(ids), [1, ids.length]), { lastOnly: true })).data());
+  const logits = await hf.scope(() => hf.noGrad(() => m.model.logitsFor(ids, { lastOnly: true })).data());
   const list = $("candidates");
   list.replaceChildren();
   for (const { id, p } of topK(logits, 10, temperature > 0 ? temperature : 1)) {

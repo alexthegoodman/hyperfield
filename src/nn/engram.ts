@@ -258,6 +258,8 @@ export interface EngramOptions extends Omit<NgramHashOptions, "layerIds"> {
   convInit?: "zeros" | "uniform";
   /** Bias on the key and value projections (default true, as the demo). */
   bias?: boolean;
+  /** Eps of the key, query and conv RMSNorms (default: RMSNorm's for key/query, 1e-5 for the conv, as the demo). */
+  normEps?: number;
 }
 
 export interface EngramInput {
@@ -289,7 +291,7 @@ export class Engram extends Module<EngramInput, Tensor> {
 
   constructor(opts: EngramOptions) {
     super();
-    const { layerId, hiddenSize, embedPerNgram, hcMult = 1, kernel = 4, bias = true } = opts;
+    const { layerId, hiddenSize, embedPerNgram, hcMult = 1, kernel = 4, bias = true, normEps } = opts;
     this.layerId = layerId;
     this.hiddenSize = hiddenSize;
     this.hcMult = hcMult;
@@ -297,12 +299,13 @@ export class Engram extends Module<EngramInput, Tensor> {
     const heads = this.hash.headsPerNgram;
     if (embedPerNgram % heads) throw new Error(`Engram: embedPerNgram ${embedPerNgram} must divide by ${heads} heads`);
     this.multi_head_embedding = new MultiHeadEmbedding(this.hash.sizes(layerId), embedPerNgram / heads);
-    this.short_conv = new ShortConv(hiddenSize, { kernel, dilation: this.hash.maxNgram, hcMult, init: opts.convInit ?? "zeros" });
+    this.short_conv = new ShortConv(hiddenSize, { kernel, dilation: this.hash.maxNgram, hcMult, init: opts.convInit ?? "zeros", normEps: normEps ?? 1e-5 });
     const memory = (this.hash.maxNgram - 1) * embedPerNgram;
     this.value_proj = new Linear(memory, hiddenSize, { bias });
     this.key_projs = Array.from({ length: hcMult }, () => new Linear(memory, hiddenSize, { bias }));
-    this.norm1 = Array.from({ length: hcMult }, () => new RMSNorm(hiddenSize));
-    this.norm2 = Array.from({ length: hcMult }, () => new RMSNorm(hiddenSize));
+    const eps = normEps === undefined ? {} : { eps: normEps };
+    this.norm1 = Array.from({ length: hcMult }, () => new RMSNorm(hiddenSize, eps));
+    this.norm2 = Array.from({ length: hcMult }, () => new RMSNorm(hiddenSize, eps));
   }
 
   /** Head-local row ids [b, s, heads] for these tokens, as the forward pass computes them. */

@@ -1,5 +1,5 @@
 import * as hf from "../../src/index.ts";
-import { type Variant, VARIANTS, type Yumon, generate, loadYumon, promptIds, weightBytes, weightsFile } from "./model.ts";
+import { type Variant, VARIANTS, type Yumon, fetchConfig, generate, loadYumon, promptIds, weightBytes, weightsFile } from "./model.ts";
 
 // ?backend=webgpu&prompt=...&prompt=...&max=60&seed=7&temperature=0.9&eval=0
 // Nothing is fetched until the run button is clicked.
@@ -12,6 +12,9 @@ const maxTokens = Number(params.get("max") ?? 60);
 const seed = Number(params.get("seed") ?? 7);
 const temperature = Number(params.get("temperature") ?? 0.9);
 const runEval = params.get("eval") !== "0";
+/** The f32 file name comes from config.json (model.pt, or model.safetensors for Burn exports). */
+const configP = fetchConfig(modelUrl);
+const fileOf = async (v: Variant) => weightsFile(v, (await configP).weights);
 
 interface Reply {
   prompt: string;
@@ -125,10 +128,14 @@ function argmaxOf(a: ArrayLike<number>): number {
 async function evaluate(models: Partial<Record<Variant, Yumon>>): Promise<void> {
   const res = await fetch(modelUrl + "eval.json");
   if (!res.ok || !res.headers.get("content-type")?.includes("json")) {
-    $("eval-note").textContent = "No eval.json - run scripts/yumon_reference.py with --eval-cache for held-out loss.";
+    $("eval-note").textContent = "No eval.json - run scripts/yumon_reference.py with --eval-cache (or yumon-pet export_dec_safetensors) for held-out loss.";
     return;
   }
-  const { samples, heldOut } = (await res.json()) as { samples: { tokens: number[]; targets: number[] }[]; heldOut: number };
+  const { samples, heldOut, results } = (await res.json()) as {
+    samples: { tokens: number[]; targets: number[] }[];
+    heldOut: number;
+    results?: { burn?: { loss: number } };
+  };
   const acc: Partial<Record<Variant, { nll: number; count: number; top1: number; kl: number; agree: number }>> = {};
   const vs = VARIANTS.filter((v) => models[v]);
   for (const v of vs) acc[v] = { nll: 0, count: 0, top1: 0, kl: 0, agree: 0 };
@@ -138,7 +145,7 @@ async function evaluate(models: Partial<Record<Variant, Yumon>>): Promise<void> 
     // f32 log-probs at the supervised positions of this sample, for KL.
     const ref: Float64Array[] = [];
     for (const v of vs) {
-      const logits = await hf.scope(() => hf.noGrad(() => models[v]!.model.logits(hf.tensor(Float32Array.from(s.tokens), [1, L]))).data());
+      const logits = await hf.scope(() => hf.noGrad(() => models[v]!.model.logitsFor(s.tokens)).data());
       const V = logits.length / L;
       const a = acc[v]!;
       let k = 0;
@@ -169,7 +176,8 @@ async function evaluate(models: Partial<Record<Variant, Yumon>>): Promise<void> 
   }
   window.compare.eval = out;
   window.compare.evalSamples = samples.length;
-  $("eval-note").textContent = `Held-out: ${samples.length} of ${heldOut} samples train_dec.py holds out (${out.f32?.tokens ?? out[vs[0]]?.tokens} supervised tokens), scored by Hyperfield.`;
+  const burn = results?.burn ? ` Burn's own f32 loss on them: ${results.burn.loss.toFixed(4)}.` : "";
+  $("eval-note").textContent = `Held-out: ${samples.length} of ${heldOut} samples the training run holds out (${out.f32?.tokens ?? out[vs[0]]?.tokens} supervised tokens), scored by Hyperfield.${burn}`;
   renderSummary();
 }
 
@@ -181,11 +189,12 @@ async function main(): Promise<void> {
 
   const models: Partial<Record<Variant, Yumon>> = {};
   for (const v of VARIANTS) {
-    setStatus("loading", `loading ${weightsFile(v)}...`);
+    const file = await fileOf(v);
+    setStatus("loading", `loading ${file}...`);
     const t0 = performance.now();
     models[v] = await loadYumon(modelUrl, v);
     await hf.sync();
-    window.compare.variants[v] = { file: weightsFile(v), fileBytes: models[v].fileBytes, weightBytes: weightBytes(models[v].model), loadMs: performance.now() - t0 };
+    window.compare.variants[v] = { file, fileBytes: models[v].fileBytes, weightBytes: weightBytes(models[v].model), loadMs: performance.now() - t0 };
     renderSummary();
   }
   if (b instanceof hf.WebGpuBackend) b.trim();
@@ -226,7 +235,8 @@ setStatus("idle", "not loaded");
 // Total size from HEAD requests (no bodies), so the button says what a click downloads.
 void Promise.all(
   VARIANTS.map((v) =>
-    fetch(modelUrl + weightsFile(v), { method: "HEAD" })
+    fileOf(v)
+      .then((f) => fetch(modelUrl + f, { method: "HEAD" }))
       .then((r) => (r.ok && !r.headers.get("content-type")?.includes("html") ? Number(r.headers.get("content-length")) : NaN))
       .catch(() => NaN),
   ),
