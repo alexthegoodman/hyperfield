@@ -10,13 +10,16 @@ type Tensor = hf.Tensor;
  * JL map in front of each SwiGLU MLP, an N-Grammer layer, elementwise attention gates,
  * interleaved-pair RoPE and RMSNorm (eps 1e-6). Burn-trained checkpoints
  * (yumon-pet `export_dec_safetensors`) also bring Engram layers (engram.rs) and a looped
- * core (looped.rs); their config.json names a `model.safetensors`.
+ * core (looped.rs), squared-ReLU MLPs (mlp_kind relu2) and Engram SOM heads over a torus
+ * N-Grammer (docs/SOM.md); their config.json names a `model.safetensors`.
  */
 
 export interface NgramConfig {
   layers: number[];
   num_clusters: number;
   heads: number;
+  /** Ids on a rows x cols torus (id = row * cols + col); only Engram SOM heads read it. */
+  torus?: [number, number] | null;
 }
 
 /** The "model" section of a train_dec.py config.json. */
@@ -33,6 +36,8 @@ export interface YumonConfig {
   jl_from_layer?: number;
   ngram?: NgramConfig | null;
   gated_attention?: "none" | "headwise" | "elementwise";
+  /** Block MLP: SwiGLU (default) or Primer's squared ReLU, w2(relu(w1 x)^2). */
+  mlp_kind?: "swiglu" | "relu2";
   engram?: EngramConfig | null;
   loop?: LoopConfig | null;
   /** f32 weights file (default model.pt). */
@@ -50,6 +55,11 @@ export interface EngramConfig {
   pad_id: number;
   /** Per layer: the StdRng multipliers and each head's prime table size (order-major). */
   hash: Record<string, { multipliers: number[]; primes: number[] }>;
+  /**
+   * SOM keys: n-grams of `coarsen x coarsen` blocks of the N-Grammer's torus ids, one lookup per
+   * N-Grammer head, `size` rows each (exact when (blocks + 1)^order fits, else the key mod a prime).
+   */
+  som?: { order: number; coarsen: number; size: number }[];
 }
 
 /** yumon-pet looped.rs: blocks core[0]..=core[1] run `passes` times. */
@@ -157,6 +167,19 @@ class SwiGLU extends nn.Module {
   }
 }
 
+class Relu2 extends nn.Module {
+  readonly w1: Lin;
+  readonly w2: Lin;
+  constructor(dIn: number, hidden: number, dOut: number) {
+    super();
+    this.w1 = linear(dIn, hidden);
+    this.w2 = linear(hidden, dOut);
+  }
+  forward(x: Tensor): Tensor {
+    return this.w2.call(this.w1.call(x).relu().square());
+  }
+}
+
 /** What a forward pass shares with every layer. */
 interface Step {
   rope: Rope;
@@ -185,7 +208,7 @@ class Block extends nn.Module<[Tensor, Step], Tensor> {
   readonly ffn_norm: hf.nn.RMSNorm;
   readonly gate: Lin | null;
   readonly jl: hf.nn.Buffer | null;
-  readonly mlp: SwiGLU;
+  readonly mlp: SwiGLU | Relu2;
 
   constructor(cfg: YumonConfig, layer: number) {
     super();
@@ -207,7 +230,7 @@ class Block extends nn.Module<[Tensor, Step], Tensor> {
       using r = hf.zeros([w, mlpIn]); // loaded from the checkpoint
       this.jl = new nn.Buffer(r);
     } else this.jl = null;
-    this.mlp = new SwiGLU(mlpIn, cfg.ff_dim, w);
+    this.mlp = cfg.mlp_kind === "relu2" ? new Relu2(mlpIn, cfg.ff_dim, w) : new SwiGLU(mlpIn, cfg.ff_dim, w);
   }
 
   forward([x, { rope, offset, cache, slot }]: [Tensor, Step]): Tensor {
@@ -273,6 +296,11 @@ class Ngram extends nn.Module {
    * first new token pairs with them instead of the "no previous" row.
    */
   forward(x: Tensor, cache?: hf.nn.KVCache, key = "ngram"): Tensor {
+    return this.run(x, cache, key).x;
+  }
+
+  /** `forward` plus the cluster ids [b, s, h] (Engram SOM heads read them). */
+  run(x: Tensor, cache?: hf.nn.KVCache, key = "ngram"): { x: Tensor; ids: Tensor } {
     const [b, s, w] = x.shape;
     const ids = this.clusterIds(x);
     // prev id: the id one position back, `k` (the "no previous" row) at position 0.
@@ -289,7 +317,180 @@ class Ngram extends nn.Module {
     const emb = this.norm.call(this.bigrams.call(flat)).reshape([b, s, w]);
     // Replaced only now: `last` (= prev) is used above and is disposed by the swap.
     if (cache) cache.set(key, s === 1 ? ids : ids.indexSelect(1, hf.tensor([s - 1])));
-    return x.add(this.out.call(emb));
+    return { x: x.add(this.out.call(emb)), ids };
+  }
+}
+
+/** Integer-valued f32 table that is not part of the state dict. */
+function lookupBuffer(values: ArrayLike<number>): hf.nn.Buffer {
+  using t = hf.tensor(Float32Array.from(values), [values.length]);
+  return new nn.Buffer(t, { persistent: false });
+}
+
+/** One SOM key of `SomEngram`: row = offset + head * size + (key mod size). */
+class SomKey extends nn.Module {
+  readonly order: number;
+  readonly radix: number;
+  /** key -> key mod size, when the key space does not fit (null = dense). */
+  readonly rows: hf.nn.Buffer | null;
+  /** First row of each N-Grammer head's table [heads]. */
+  readonly heads: hf.nn.Buffer;
+
+  constructor(order: number, radix: number, size: number, offset: number, ngHeads: number) {
+    super();
+    this.order = order;
+    this.radix = radix;
+    const space = radix ** order;
+    this.rows = space === size ? null : lookupBuffer(Array.from({ length: space }, (_, k) => k % size));
+    this.heads = lookupBuffer(Array.from({ length: ngHeads }, (_, h) => offset + h * size));
+  }
+
+  /** Keys [b, s, heads] -> table rows. */
+  forward(key: Tensor): Tensor {
+    const k = this.rows ? this.rows.indexSelect(0, key.reshape([-1])).reshape(key.shape) : key;
+    return k.add(this.heads);
+  }
+}
+
+/** nn.MultiHeadEmbedding with room for the SOM rows after the hash heads'. */
+class EngramTable extends nn.Module {
+  readonly embedding: Emb;
+  readonly offsets: hf.nn.Buffer;
+  constructor(primes: number[], rows: number, dim: number) {
+    super();
+    this.embedding = new nn.Embedding(rows, dim);
+    const off: number[] = [];
+    primes.reduce((acc, p) => (off.push(acc), acc + p), 0);
+    using o = hf.tensor(off, [off.length]);
+    this.offsets = new nn.Buffer(o);
+  }
+
+  /** Head-local hash rows [b, s, heads] -> [b, s, heads * dim]. */
+  forward(rows: Tensor): Tensor {
+    const [b, s] = rows.shape;
+    return this.embedding.call(rows.add(this.offsets)).reshape([b, s, -1]);
+  }
+}
+
+/**
+ * Engram with SOM heads (engram.rs `som`, docs/SOM.md). Besides nn.Engram's hashed token
+ * n-grams, each SOM key reads, per N-Grammer head, the n-gram of coarse torus blocks of the
+ * cluster ids up to this position; those rows follow the hash heads' in the same table, and the
+ * memory is [hash heads, SOM keys x N-Grammer heads] wide. Parameter names are nn.Engram's
+ * (hcMult 1). Returns the update; the caller adds it to the residual.
+ */
+interface SomEngramInput {
+  x: Tensor;
+  /** Token ids on the host. */
+  ids: ArrayLike<number>;
+  /** The N-Grammer's cluster ids [b, s, ngHeads]. */
+  codes: Tensor;
+  cache?: hf.nn.KVCache;
+}
+
+class SomEngram extends nn.Module<SomEngramInput, Tensor> {
+  readonly layer: number;
+  readonly hash: hf.nn.NgramHash;
+  /** Cluster ids kept from earlier calls (largest order - 1). */
+  readonly history: number;
+  /** Cluster id standing for "before the sequence". */
+  readonly bos: number;
+  readonly ngHeads: number;
+  readonly multi_head_embedding: EngramTable;
+  readonly key_projs: Lin[];
+  readonly value_proj: Lin;
+  readonly norm1: hf.nn.RMSNorm[];
+  readonly norm2: hf.nn.RMSNorm[];
+  readonly short_conv: hf.nn.ShortConv;
+  /** Block of each cluster id, and of `bos` last (SomGrid::coarse_map). */
+  readonly cells: hf.nn.Buffer;
+  readonly keys: SomKey[];
+
+  constructor(cfg: YumonConfig, layer: number) {
+    super();
+    const e = cfg.engram!;
+    const ng = cfg.ngram;
+    if (!ng?.torus) throw new Error("Engram SOM heads need an N-Grammer torus");
+    const w = cfg.embed_dim;
+    this.layer = layer;
+    const hash = e.hash[String(layer)];
+    this.hash = new nn.NgramHash({
+      maxNgram: e.max_ngram, headsPerNgram: e.heads, tableSizes: Array(e.max_ngram - 1).fill(e.table_rows),
+      layerIds: e.layers, vocabSize: cfg.vocab_size, padId: e.pad_id, multipliers: { [layer]: hash.multipliers },
+    });
+    if (this.hash.sizes(layer).join() !== hash.primes.join()) throw new Error(`engram.${layer}: primes ${this.hash.sizes(layer)} differ from the checkpoint's ${hash.primes}`);
+    const [rows, cols] = ng.torus;
+    this.ngHeads = ng.heads;
+    this.bos = rows * cols;
+    const som = e.som!;
+    const f = som[0].coarsen;
+    if (som.some((k) => k.coarsen !== f)) throw new Error("Engram SOM keys with different coarsen values are not supported");
+    const bc = cols / f;
+    const blocks = (rows / f) * bc;
+    this.cells = lookupBuffer([...Array.from({ length: rows * cols }, (_, id) => Math.floor(id / cols / f) * bc + Math.floor((id % cols) / f)), blocks]);
+    let total = hash.primes.reduce((a, b) => a + b, 0);
+    this.keys = som.map((k) => {
+      const key = new SomKey(k.order, blocks + 1, k.size, total, ng.heads);
+      total += k.size * ng.heads;
+      return key;
+    });
+    this.history = Math.max(...som.map((k) => k.order - 1));
+    this.multi_head_embedding = new EngramTable(hash.primes, total, e.head_dim);
+    const memory = (this.hash.totalHeads + som.length * ng.heads) * e.head_dim;
+    this.key_projs = [linear(memory, w)];
+    this.value_proj = linear(memory, w);
+    this.norm1 = [new nn.RMSNorm(w, { eps: EPS })];
+    this.norm2 = [new nn.RMSNorm(w, { eps: EPS })];
+    this.short_conv = new nn.ShortConv(w, { kernel: e.kernel, dilation: e.max_ngram, hcMult: 1, normEps: EPS });
+  }
+
+  forward({ x, ids, codes, cache }: SomEngramInput): Tensor {
+    const [b, s, w] = x.shape;
+    const n = this.hash.maxNgram;
+    const be = { backend: x.backend };
+    // Hash heads, as nn.Engram (the last n - 1 raw ids carry over in the cache).
+    const idsKey = `engram.${this.layer}.ids`;
+    const prev = cache?.getHost<Int32Array>(idsKey);
+    const hashRows = this.hash.hash(ids, b, s, this.layer, prev);
+    if (cache) {
+      const next = new Int32Array(b * (n - 1));
+      for (let i = 0; i < b; i++) {
+        for (let k = 0; k < n - 1; k++) {
+          const t = s - (n - 1) + k;
+          next[i * (n - 1) + k] = t >= 0 ? ids[i * s + t] : prev ? prev[i * (n - 1) + (n - 1) + t] : -1;
+        }
+      }
+      cache.setHost(idsKey, next);
+    }
+    const table = this.multi_head_embedding;
+    const parts = [table.call(hf.tensor(hashRows, [b, s, this.hash.totalHeads], be))];
+    // SOM keys: key = sum_k cell[t - k] * radix^k over the blocks of the cluster ids.
+    const h = this.history;
+    const codesKey = `engram.${this.layer}.codes`;
+    const prevCodes = cache?.get(codesKey) ?? hf.full([b, h, this.ngHeads], this.bos, be);
+    const all = hf.cat([prevCodes, codes], 1); // [b, h + s, heads]
+    const cells = this.cells.indexSelect(0, all.reshape([-1])).reshape([b, h + s, this.ngHeads]);
+    const back = (k: number) => cells.indexSelect(1, hf.arange(h - k, h - k + s, 1, be));
+    for (const k of this.keys) {
+      let key = back(0);
+      for (let j = 1, r = 1; j < k.order; j++) key = key.add(back(j).mul((r *= k.radix)));
+      parts.push(table.embedding.call(k.call(key)).reshape([b, s, -1]));
+    }
+    if (cache) cache.set(codesKey, all.indexSelect(1, hf.arange(s, s + h, 1, be)));
+    const memory = hf.cat(parts, -1);
+    const key = this.norm1[0].call(this.key_projs[0].call(memory));
+    const dot = key.mul(this.norm2[0].call(x)).sum(-1, true).div(Math.sqrt(w));
+    const gate = dot.abs().maximum(1e-6).sqrt().mul(dot.sign()).sigmoid();
+    const value = this.value_proj.call(memory).mul(gate);
+    const convKey = `engram.${this.layer}.conv`;
+    const history = cache?.get(convKey);
+    const { y, normed } = this.short_conv.run(value.unsqueeze(2), history);
+    if (cache) {
+      const keep = this.short_conv.conv.history;
+      const c = hf.cat([history ?? hf.zeros([b, keep, w], be), normed], 1);
+      cache.set(convKey, c.indexSelect(1, hf.arange(c.shape[1] - keep, c.shape[1], 1, be)));
+    }
+    return value.add(y.reshape([b, s, w]));
   }
 }
 
@@ -313,7 +514,7 @@ export class YumonDec extends nn.Module<Tensor, Tensor> {
   readonly embed_in: Lin | null;
   readonly blocks: Block[];
   readonly ngram: Ngram[];
-  readonly engram: hf.nn.Engram[];
+  readonly engram: (hf.nn.Engram | SomEngram)[];
   readonly steps: LoopStep[];
   readonly norm: hf.nn.RMSNorm;
   readonly head_down: Lin | null;
@@ -336,6 +537,10 @@ export class YumonDec extends nn.Module<Tensor, Tensor> {
     this.engram = [];
     const e = cfg.engram;
     for (const l of e?.layers ?? []) {
+      if (e!.som?.length) {
+        this.engram[l] = new SomEngram(cfg, l);
+        continue;
+      }
       const hash = e!.hash[String(l)];
       const layer = new nn.Engram({
         layerId: l, layerIds: e!.layers, hiddenSize: w, hcMult: 1, maxNgram: e!.max_ngram, headsPerNgram: e!.heads,
@@ -363,16 +568,21 @@ export class YumonDec extends nn.Module<Tensor, Tensor> {
     onStage?.("embed_in", x);
     const loop = this.cfg.loop;
     let prelude: Tensor | undefined;
+    // Cluster ids of the latest N-Grammer layer, for Engram SOM heads.
+    let codes: Tensor | undefined;
     for (const { layer: l, pass, slot } of this.steps) {
       if (pass === 0) {
         const ng = this.ngram[l];
         if (ng) {
-          x = ng.forward(x, cache, `ngram.${l}`);
+          ({ x, ids: codes } = ng.run(x, cache, `ngram.${l}`));
           onStage?.(`ngram.${l}`, x);
         }
         const en = this.engram[l];
         if (en) {
-          x = x.add(en.call({ hidden: x, ids: ids!, cache }));
+          if (en instanceof SomEngram) {
+            if (!codes) throw new Error(`engram.${l}: SOM heads need an N-Grammer layer at or before it`);
+            x = x.add(en.call({ x, ids: ids!, codes, cache }));
+          } else x = x.add(en.call({ hidden: x, ids: ids!, cache }));
           onStage?.(`engram.${l}`, x);
         }
       }
